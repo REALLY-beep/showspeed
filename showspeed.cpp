@@ -722,7 +722,15 @@ static LRESULT CALLBACK SettingsProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
             }
             break;
         case IDC_AUTOSTART: SetAutostart(IsDlgButtonChecked(w, id) == BST_CHECKED); break;
-        case IDC_OPENINI:   ShellExecuteW(w, L"open", L"notepad.exe", g_iniPath, nullptr, SW_SHOWNORMAL); break;
+        case IDC_OPENINI: {
+            // Open with whatever app is associated with .ini files; if none, Notepad.
+            SaveConfig();   // make sure the file exists
+            if ((INT_PTR)ShellExecuteW(w, L"open", g_iniPath, nullptr, nullptr, SW_SHOWNORMAL) <= 32) {
+                std::wstring arg = L"\"" + std::wstring(g_iniPath) + L"\"";
+                ShellExecuteW(w, L"open", L"notepad.exe", arg.c_str(), nullptr, SW_SHOWNORMAL);
+            }
+            break;
+        }
         case IDC_RESET:     g_cfg = Config(); FillSettings(w); Changed(); break;
         case IDC_CLOSE: case IDCANCEL: DestroyWindow(w); break;
         }
