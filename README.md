@@ -18,10 +18,11 @@ A small Windows app that shows your real-time internet speed on the taskbar, jus
 
 ## Settings
 
-Open the settings window by right-clicking the widget and choosing **Настройки…**, by double-clicking the widget, or by running `showspeed.exe` again while it is already running. Changes apply immediately.
+Open the settings window by right-clicking the widget and choosing **Settings…** (**Настройки…**), by double-clicking the widget, or by running `showspeed.exe` again while it is already running. Changes apply immediately.
 
 | Setting | Options |
 |---|---|
+| Language | Русский / English (defaults to the Windows language) |
 | Units | bytes (KB/s, MB/s) or bits (Kbit/s, Mbit/s), like speed tests |
 | Update interval | 0.5 / 1 / 2 / 5 seconds |
 | Font | any installed font, size 6–24 pt, bold |
@@ -34,6 +35,8 @@ Open the settings window by right-clicking the widget and choosing **Настр�
 Settings are stored in `%APPDATA%\ShowSpeed\config.ini`. You can also edit that file by hand; the widget picks up the changes within half a second.
 
 ```ini
+[General]
+language=ru        ; ru | en
 [Display]
 units=bytes        ; bytes | bits
 interval_ms=1000   ; 250–10000

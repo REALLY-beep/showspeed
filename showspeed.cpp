@@ -55,7 +55,11 @@ enum { WM_APP_SETTINGS = WM_APP + 1 };   // second launch → open settings
 
 // ============================================================ config
 
+// Interface language default: Russian if Windows is in Russian, otherwise English.
+static bool SystemIsRussian() { return PRIMARYLANGID(GetUserDefaultUILanguage()) == LANG_RUSSIAN; }
+
 struct Config {
+    bool     english   = !SystemIsRussian();   // interface language
     bool     bits      = false;          // false: KB/s, MB/s   true: Kbit/s, Mbit/s
     int      interval  = 1000;           // update period, ms
     wchar_t  font[LF_FACESIZE] = L"Segoe UI";
@@ -71,6 +75,47 @@ struct Config {
 };
 
 static Config   g_cfg;
+
+// ============================================================ interface strings (RU / EN)
+
+enum Str {
+    S_MENU_SETTINGS, S_AUTOSTART, S_EXIT, S_TITLE, S_LANGUAGE,
+    S_UNITS, S_BYTES, S_BITS, S_INTERVAL, S_INT_05, S_INT_1, S_INT_2, S_INT_5,
+    S_FONT, S_BOLD, S_ONELINE, S_ARROWS, S_COLORS, S_AUTOCOLOR,
+    S_COL_TEXT, S_COL_DOWN, S_COL_UP, S_OFFSET, S_OPENINI, S_RESET, S_CLOSE, S_COUNT
+};
+
+static const wchar_t* const kStrings[S_COUNT][2] = {
+    // { русский, English }
+    {L"Настройки…",                      L"Settings…"},
+    {L"Запускать при входе в Windows",   L"Start with Windows"},
+    {L"Выход",                           L"Exit"},
+    {L"ShowSpeed — настройки",           L"ShowSpeed — settings"},
+    {L"Язык:",                           L"Language:"},
+    {L"Единицы:",                        L"Units:"},
+    {L"Байты (KB/s, MB/s)",              L"Bytes (KB/s, MB/s)"},
+    {L"Биты (Kbit/s, Mbit/s)",           L"Bits (Kbit/s, Mbit/s)"},
+    {L"Обновлять каждые:",               L"Update every:"},
+    {L"0,5 секунды",                     L"0.5 seconds"},
+    {L"1 секунду",                       L"1 second"},
+    {L"2 секунды",                       L"2 seconds"},
+    {L"5 секунд",                        L"5 seconds"},
+    {L"Шрифт:",                          L"Font:"},
+    {L", жирный",                        L", bold"},
+    {L"В одну строку",                   L"One line"},
+    {L"Показывать стрелки ↓ ↑",          L"Show arrows ↓ ↑"},
+    {L"Цвета:",                          L"Colours:"},
+    {L"Авто (по теме Windows)",          L"Auto (Windows theme)"},
+    {L"Текст",                           L"Text"},
+    {L"Загрузка",                        L"Download"},
+    {L"Отдача",                          L"Upload"},
+    {L"Отступ от трея, px:",             L"Offset from tray, px:"},
+    {L"Открыть config.ini",              L"Open config.ini"},
+    {L"Сбросить",                        L"Reset"},
+    {L"Закрыть",                         L"Close"},
+};
+
+static const wchar_t* T(Str s) { return kStrings[s][g_cfg.english ? 1 : 0]; }
 static wchar_t  g_iniPath[MAX_PATH];
 static FILETIME g_iniTime;              // last write time we know about
 
@@ -115,6 +160,7 @@ static void WriteInt(const wchar_t* sec, const wchar_t* key, int v) {
 
 static void SaveConfig() {
     const Config& c = g_cfg;
+    WritePrivateProfileStringW(L"General", L"language", c.english ? L"en" : L"ru", g_iniPath);
     WritePrivateProfileStringW(L"Display", L"units", c.bits ? L"bits" : L"bytes", g_iniPath);
     WriteInt(L"Display", L"interval_ms", c.interval);
     WriteInt(L"Display", L"one_line", c.oneLine);
@@ -134,6 +180,8 @@ static void LoadConfig() {
     Config d;   // defaults
     Config& c = g_cfg;
     wchar_t buf[LF_FACESIZE];
+    GetPrivateProfileStringW(L"General", L"language", d.english ? L"en" : L"ru", buf, LF_FACESIZE, g_iniPath);
+    c.english  = _wcsicmp(buf, L"en") == 0;
     GetPrivateProfileStringW(L"Display", L"units", L"bytes", buf, LF_FACESIZE, g_iniPath);
     c.bits     = _wcsicmp(buf, L"bits") == 0;
     c.interval = ReadInt(L"Display", L"interval_ms", d.interval, 250, 10000);
@@ -441,7 +489,7 @@ static void ApplyConfig() {
 enum {
     IDC_BYTES = 200, IDC_BITS, IDC_INTERVAL, IDC_FONT, IDC_ONELINE, IDC_ARROWS,
     IDC_AUTOCOLOR, IDC_COL_TEXT, IDC_COL_DOWN, IDC_COL_UP, IDC_OFFSET, IDC_OFFSET_SPIN,
-    IDC_AUTOSTART, IDC_OPENINI, IDC_RESET, IDC_CLOSE
+    IDC_AUTOSTART, IDC_OPENINI, IDC_RESET, IDC_CLOSE, IDC_LANG
 };
 
 static const int kIntervals[] = {500, 1000, 2000, 5000};
@@ -450,12 +498,13 @@ static bool  g_filling;   // true while we set control values ourselves
 
 static std::wstring FontLabel() {
     wchar_t buf[96];
-    swprintf(buf, 96, L"%s, %d pt%s", g_cfg.font, g_cfg.fontPt, g_cfg.bold ? L", жирный" : L"");
+    swprintf(buf, 96, L"%s, %d pt%s", g_cfg.font, g_cfg.fontPt, g_cfg.bold ? T(S_BOLD) : L"");
     return buf;
 }
 
 static void FillSettings(HWND w) {
     g_filling = true;
+    ComboBox_SetCurSel(GetDlgItem(w, IDC_LANG), g_cfg.english ? 1 : 0);
     CheckRadioButton(w, IDC_BYTES, IDC_BITS, g_cfg.bits ? IDC_BITS : IDC_BYTES);
     HWND cb = GetDlgItem(w, IDC_INTERVAL);
     int sel = 1;
@@ -529,37 +578,43 @@ static void BuildSettings(HWND w) {
     const int L = 16, C = 150, CW = 258, RH = 30;
     int y = 16;
 
-    add(L"STATIC", L"Единицы:", 0, -1, L, y + 3, 130, 20);
-    add(L"BUTTON", L"Байты (KB/s, MB/s)", BS_AUTORADIOBUTTON | WS_GROUP | WS_TABSTOP, IDC_BYTES, C, y, CW, 22);
-    y += 24;
-    add(L"BUTTON", L"Биты (Kbit/s, Mbit/s)", BS_AUTORADIOBUTTON, IDC_BITS, C, y, CW, 22);
+    add(L"STATIC", T(S_LANGUAGE), 0, -1, L, y + 3, 130, 20);
+    HWND lang = add(WC_COMBOBOXW, L"", CBS_DROPDOWNLIST | WS_TABSTOP | WS_GROUP, IDC_LANG, C, y, 120, 120);
+    ComboBox_AddString(lang, L"Русский");
+    ComboBox_AddString(lang, L"English");
     y += RH + 4;
 
-    add(L"STATIC", L"Обновлять каждые:", 0, -1, L, y + 3, 130, 20);
+    add(L"STATIC", T(S_UNITS), 0, -1, L, y + 3, 130, 20);
+    add(L"BUTTON", T(S_BYTES), BS_AUTORADIOBUTTON | WS_GROUP | WS_TABSTOP, IDC_BYTES, C, y, CW, 22);
+    y += 24;
+    add(L"BUTTON", T(S_BITS), BS_AUTORADIOBUTTON, IDC_BITS, C, y, CW, 22);
+    y += RH + 4;
+
+    add(L"STATIC", T(S_INTERVAL), 0, -1, L, y + 3, 130, 20);
     HWND cb = add(WC_COMBOBOXW, L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP | WS_GROUP,
                   IDC_INTERVAL, C, y, 120, 200);
-    for (const wchar_t* s : {L"0,5 секунды", L"1 секунду", L"2 секунды", L"5 секунд"})
-        ComboBox_AddString(cb, s);
+    for (Str s : {S_INT_05, S_INT_1, S_INT_2, S_INT_5})
+        ComboBox_AddString(cb, T(s));
     y += RH + 4;
 
-    add(L"STATIC", L"Шрифт:", 0, -1, L, y + 4, 130, 20);
+    add(L"STATIC", T(S_FONT), 0, -1, L, y + 4, 130, 20);
     add(L"BUTTON", L"", BS_PUSHBUTTON | WS_TABSTOP, IDC_FONT, C, y, CW, 26);
     y += RH + 4;
 
-    add(L"BUTTON", L"В одну строку", BS_AUTOCHECKBOX | WS_TABSTOP, IDC_ONELINE, C, y, CW, 22);
+    add(L"BUTTON", T(S_ONELINE), BS_AUTOCHECKBOX | WS_TABSTOP, IDC_ONELINE, C, y, CW, 22);
     y += 26;
-    add(L"BUTTON", L"Показывать стрелки ↓ ↑", BS_AUTOCHECKBOX | WS_TABSTOP, IDC_ARROWS, C, y, CW, 22);
+    add(L"BUTTON", T(S_ARROWS), BS_AUTOCHECKBOX | WS_TABSTOP, IDC_ARROWS, C, y, CW, 22);
     y += RH + 4;
 
-    add(L"STATIC", L"Цвета:", 0, -1, L, y + 3, 130, 20);
-    add(L"BUTTON", L"Авто (по теме Windows)", BS_AUTOCHECKBOX | WS_TABSTOP, IDC_AUTOCOLOR, C, y, CW, 22);
+    add(L"STATIC", T(S_COLORS), 0, -1, L, y + 3, 130, 20);
+    add(L"BUTTON", T(S_AUTOCOLOR), BS_AUTOCHECKBOX | WS_TABSTOP, IDC_AUTOCOLOR, C, y, CW, 22);
     y += 28;
-    add(L"BUTTON", L"Текст",     BS_OWNERDRAW | WS_TABSTOP, IDC_COL_TEXT, C,       y, 76, 26);
-    add(L"BUTTON", L"Загрузка",  BS_OWNERDRAW | WS_TABSTOP, IDC_COL_DOWN, C + 80,  y, 92, 26);
-    add(L"BUTTON", L"Отдача",    BS_OWNERDRAW | WS_TABSTOP, IDC_COL_UP,   C + 176, y, 82, 26);
+    add(L"BUTTON", T(S_COL_TEXT), BS_OWNERDRAW | WS_TABSTOP, IDC_COL_TEXT, C,       y, 76, 26);
+    add(L"BUTTON", T(S_COL_DOWN), BS_OWNERDRAW | WS_TABSTOP, IDC_COL_DOWN, C + 80,  y, 92, 26);
+    add(L"BUTTON", T(S_COL_UP), BS_OWNERDRAW | WS_TABSTOP, IDC_COL_UP,   C + 176, y, 82, 26);
     y += RH + 8;
 
-    add(L"STATIC", L"Отступ от трея, px:", 0, -1, L, y + 3, 130, 20);
+    add(L"STATIC", T(S_OFFSET), 0, -1, L, y + 3, 130, 20);
     HWND ed = add(L"EDIT", L"", ES_NUMBER | WS_BORDER | WS_TABSTOP, IDC_OFFSET, C, y, 70, 24);
     HWND spin = CreateWindowExW(0, UPDOWN_CLASSW, nullptr,
         WS_CHILD | WS_VISIBLE | UDS_SETBUDDYINT | UDS_ALIGNRIGHT | UDS_ARROWKEYS | UDS_NOTHOUSANDS,
@@ -568,12 +623,12 @@ static void BuildSettings(HWND w) {
     SendMessageW(spin, UDM_SETRANGE32, 0, 3000);
     y += RH + 4;
 
-    add(L"BUTTON", L"Запускать при входе в Windows", BS_AUTOCHECKBOX | WS_TABSTOP, IDC_AUTOSTART, L, y, 300, 22);
+    add(L"BUTTON", T(S_AUTOSTART), BS_AUTOCHECKBOX | WS_TABSTOP, IDC_AUTOSTART, L, y, 300, 22);
     y += RH + 10;
 
-    add(L"BUTTON", L"Открыть config.ini", BS_PUSHBUTTON | WS_TABSTOP, IDC_OPENINI, L, y, 130, 28);
-    add(L"BUTTON", L"Сбросить",           BS_PUSHBUTTON | WS_TABSTOP, IDC_RESET,   C + CW - 210, y, 100, 28);
-    add(L"BUTTON", L"Закрыть",            BS_DEFPUSHBUTTON | WS_TABSTOP, IDC_CLOSE, C + CW - 100, y, 100, 28);
+    add(L"BUTTON", T(S_OPENINI), BS_PUSHBUTTON | WS_TABSTOP, IDC_OPENINI, L, y, 130, 28);
+    add(L"BUTTON", T(S_RESET), BS_PUSHBUTTON | WS_TABSTOP, IDC_RESET,   C + CW - 210, y, 100, 28);
+    add(L"BUTTON", T(S_CLOSE), BS_DEFPUSHBUTTON | WS_TABSTOP, IDC_CLOSE, C + CW - 100, y, 100, 28);
     y += 28 + 16;
 
     // Size the window so the client area fits the controls.
@@ -609,6 +664,15 @@ static void DrawColorButton(const DRAWITEMSTRUCT* d) {
     if (d->itemState & ODS_FOCUS) { RECT f = d->rcItem; InflateRect(&f, -3, -3); DrawFocusRect(d->hDC, &f); }
 }
 
+static void BuildSettings(HWND w);
+
+// Recreate all controls, e.g. after a language or DPI change.
+static void RebuildSettings(HWND w) {
+    for (HWND c = GetWindow(w, GW_CHILD); c; c = GetWindow(w, GW_CHILD)) DestroyWindow(c);
+    SetWindowTextW(w, T(S_TITLE));
+    BuildSettings(w);
+}
+
 static LRESULT CALLBACK SettingsProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case WM_CREATE:
@@ -624,6 +688,13 @@ static LRESULT CALLBACK SettingsProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
         if (g_filling) return 0;
         int id = LOWORD(wp), code = HIWORD(wp);
         switch (id) {
+        case IDC_LANG:
+            if (code == CBN_SELCHANGE) {
+                g_cfg.english = ComboBox_GetCurSel(GetDlgItem(w, IDC_LANG)) == 1;
+                SaveConfig();
+                RebuildSettings(w);
+            }
+            break;
         case IDC_BYTES: case IDC_BITS:
             g_cfg.bits = IsDlgButtonChecked(w, IDC_BITS) == BST_CHECKED; Changed(); break;
         case IDC_INTERVAL:
@@ -659,10 +730,9 @@ static LRESULT CALLBACK SettingsProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_DPICHANGED: {
         // Rebuild the controls at the new scale.
-        for (HWND c = GetWindow(w, GW_CHILD); c; c = GetWindow(w, GW_CHILD)) DestroyWindow(c);
         RECT* r = (RECT*)lp;
         SetWindowPos(w, nullptr, r->left, r->top, r->right - r->left, r->bottom - r->top, SWP_NOZORDER);
-        BuildSettings(w);
+        RebuildSettings(w);
         return 0;
     }
     case WM_CLOSE:
@@ -682,7 +752,7 @@ static void OpenSettings() {
         return;
     }
     POINT pt; GetCursorPos(&pt);
-    g_settings = CreateWindowExW(0, kSettingsClass, L"ShowSpeed — настройки",
+    g_settings = CreateWindowExW(0, kSettingsClass, T(S_TITLE),
                                  WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
                                  CW_USEDEFAULT, CW_USEDEFAULT, 400, 500,
                                  nullptr, nullptr, g_inst, nullptr);
@@ -702,11 +772,11 @@ static void OpenSettings() {
 
 static void ShowMenu() {
     HMENU m = CreatePopupMenu();
-    AppendMenuW(m, MF_STRING, CMD_SETTINGS, L"Настройки…");
+    AppendMenuW(m, MF_STRING, CMD_SETTINGS, T(S_MENU_SETTINGS));
     AppendMenuW(m, MF_STRING | (AutostartEnabled() ? MF_CHECKED : 0), CMD_AUTOSTART,
-                L"Запускать при входе в Windows");
+                T(S_AUTOSTART));
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(m, MF_STRING, CMD_EXIT, L"Выход");
+    AppendMenuW(m, MF_STRING, CMD_EXIT, T(S_EXIT));
     SetMenuDefaultItem(m, CMD_SETTINGS, FALSE);
     POINT p; GetCursorPos(&p);
     SetForegroundWindow(g_ctrl);
@@ -758,9 +828,13 @@ static LRESULT CALLBACK CtrlProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             // config.ini edited by hand? Reload it.
             FILETIME t = IniWriteTime();
             if (CompareFileTime(&t, &g_iniTime) != 0) {
+                bool wasEnglish = g_cfg.english;
                 LoadConfig();
                 ApplyConfig();
-                if (g_settings) FillSettings(g_settings);
+                if (g_settings) {
+                    if (wasEnglish != g_cfg.english) RebuildSettings(g_settings);
+                    else FillSettings(g_settings);
+                }
             }
         }
         return 0;
