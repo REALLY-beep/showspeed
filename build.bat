@@ -9,4 +9,4 @@ if not defined VSDIR (
 )
 call "%VSDIR%\VC\Auxiliary\Build\vcvars64.bat" >nul
 cd /d "%~dp0"
-cl /nologo /O2 /EHsc /utf-8 /std:c++17 /DUNICODE /D_UNICODE showspeed.cpp /Fe:showspeed.exe /link /SUBSYSTEM:WINDOWS
+cl /nologo /O2 /EHsc /utf-8 /std:c++17 /DUNICODE /D_UNICODE showspeed.cpp /Fe:showspeed.exe /link /SUBSYSTEM:WINDOWS /MANIFEST:EMBED /MANIFESTINPUT:showspeed.manifest
