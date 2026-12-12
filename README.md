@@ -9,14 +9,47 @@ A small Windows app that shows your real-time internet speed on the taskbar, jus
 
 ## Features
 
-- Updates once per second (download ↓ / upload ↑)
+- Shows download ↓ and upload ↑ speed, updated in real time
 - Counts only physical adapters (Wi‑Fi, Ethernet), so traffic through VPN and virtual adapters is not counted twice
-- Text colour follows the light/dark taskbar theme
-- Lives inside the taskbar as its child window, so it is visible exactly when the taskbar is: no flicker, and it hides together with the taskbar in fullscreen games and videos
+- Owned by the taskbar window, so it always stays on top of the taskbar and goes below fullscreen games and videos together with it
 - Follows the tray position and comes back by itself after Explorer restarts
 - Per-monitor DPI aware
 - Single instance only
-- Right-click menu: start with Windows, exit
+
+## Settings
+
+Open the settings window by right-clicking the widget and choosing **Настройки…**, by double-clicking the widget, or by running `showspeed.exe` again while it is already running. Changes apply immediately.
+
+| Setting | Options |
+|---|---|
+| Units | bytes (KB/s, MB/s) or bits (Kbit/s, Mbit/s), like speed tests |
+| Update interval | 0.5 / 1 / 2 / 5 seconds |
+| Font | any installed font, size 6–24 pt, bold |
+| Layout | two lines, or one line |
+| Arrows | show or hide ↓ ↑ |
+| Colours | follow the light/dark Windows theme, or pick text, download and upload colours |
+| Offset from tray | gap in px, to move the widget further left |
+| Start with Windows | on/off |
+
+Settings are stored in `%APPDATA%\ShowSpeed\config.ini`. You can also edit that file by hand; the widget picks up the changes within half a second.
+
+```ini
+[Display]
+units=bytes        ; bytes | bits
+interval_ms=1000   ; 250–10000
+one_line=0
+arrows=1
+offset_px=4
+[Font]
+name=Segoe UI
+size_pt=9
+bold=0
+[Colors]
+auto=1             ; 1 = follow the Windows theme, 0 = use the colours below
+text=#F0F0F0
+download=#5ADC8C
+upload=#6EAAFF
+```
 
 ## Build
 

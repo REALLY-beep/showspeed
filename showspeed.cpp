@@ -5,6 +5,10 @@
 // shown exactly when the taskbar is shown: no z-order fights, no guessing about
 // fullscreen apps. Layered child windows need the Windows 8+ manifest
 // (showspeed.manifest), which build.bat embeds.
+//
+// Settings live in %APPDATA%\ShowSpeed\config.ini. They can be changed in the
+// settings window (right-click → Настройки, or double-click the widget) or by
+// editing the file; edits to the file are picked up automatically.
 
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -13,12 +17,18 @@
 #include <winsock2.h>
 #include <ws2ipdef.h>
 #include <windows.h>
+#include <windowsx.h>
+#include <commctrl.h>
+#include <commdlg.h>
+#include <shellapi.h>
+#include <shlobj.h>
 #include <iphlpapi.h>
 #include <netioapi.h>
 #include <objidl.h>
 #include <gdiplus.h>
 #include <string>
 #include <cstdio>
+#include <cwchar>
 #include <algorithm>
 
 #pragma comment(lib, "iphlpapi.lib")
@@ -26,27 +36,137 @@
 #pragma comment(lib, "advapi32.lib")
 #pragma comment(lib, "user32.lib")
 #pragma comment(lib, "gdi32.lib")
+#pragma comment(lib, "comctl32.lib")
+#pragma comment(lib, "comdlg32.lib")
+#pragma comment(lib, "shell32.lib")
+#pragma comment(lib, "ole32.lib")
 
 using namespace Gdiplus;
 
-static const wchar_t* kCtrlClass    = L"ShowSpeedController";
-static const wchar_t* kOverlayClass = L"ShowSpeedOverlay";
+static const wchar_t* kCtrlClass     = L"ShowSpeedController";
+static const wchar_t* kOverlayClass  = L"ShowSpeedOverlay";
+static const wchar_t* kSettingsClass = L"ShowSpeedSettings";
 static const wchar_t* kRunKey  = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 static const wchar_t* kRunName = L"ShowSpeed";
 
 enum { TIMER_SPEED = 1, TIMER_POS = 2 };
-enum { CMD_AUTOSTART = 100, CMD_EXIT = 101 };
+enum { CMD_SETTINGS = 100, CMD_AUTOSTART, CMD_EXIT };
+enum { WM_APP_SETTINGS = WM_APP + 1 };   // second launch → open settings
+
+// ============================================================ config
+
+struct Config {
+    bool     bits      = false;          // false: KB/s, MB/s   true: Kbit/s, Mbit/s
+    int      interval  = 1000;           // update period, ms
+    wchar_t  font[LF_FACESIZE] = L"Segoe UI";
+    int      fontPt    = 9;
+    bool     bold      = false;
+    bool     oneLine   = false;          // "↓ 1.2 MB/s  ↑ 300 KB/s" in one row
+    bool     arrows    = true;
+    bool     autoColor = true;           // follow light/dark taskbar theme
+    COLORREF text      = RGB(240, 240, 240);
+    COLORREF down      = RGB(90, 220, 140);
+    COLORREF up        = RGB(110, 170, 255);
+    int      offset    = 4;              // gap between widget and tray, px at 100% scale
+};
+
+static Config   g_cfg;
+static wchar_t  g_iniPath[MAX_PATH];
+static FILETIME g_iniTime;              // last write time we know about
+
+static void InitIniPath() {
+    PWSTR appdata = nullptr;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_RoamingAppData, 0, nullptr, &appdata))) {
+        swprintf(g_iniPath, MAX_PATH, L"%s\\ShowSpeed", appdata);
+        CreateDirectoryW(g_iniPath, nullptr);
+        wcscat_s(g_iniPath, L"\\config.ini");
+        CoTaskMemFree(appdata);
+    }
+}
+
+static FILETIME IniWriteTime() {
+    WIN32_FILE_ATTRIBUTE_DATA a{};
+    GetFileAttributesExW(g_iniPath, GetFileExInfoStandard, &a);
+    return a.ftLastWriteTime;
+}
+
+static COLORREF ReadColor(const wchar_t* key, COLORREF def) {
+    wchar_t buf[16];
+    GetPrivateProfileStringW(L"Colors", key, L"", buf, 16, g_iniPath);
+    unsigned r, g, b;
+    if (swscanf_s(buf, L"#%02x%02x%02x", &r, &g, &b) == 3) return RGB(r, g, b);
+    return def;
+}
+
+static void WriteColor(const wchar_t* key, COLORREF c) {
+    wchar_t buf[16];
+    swprintf(buf, 16, L"#%02X%02X%02X", GetRValue(c), GetGValue(c), GetBValue(c));
+    WritePrivateProfileStringW(L"Colors", key, buf, g_iniPath);
+}
+
+static int ReadInt(const wchar_t* sec, const wchar_t* key, int def, int lo, int hi) {
+    return std::clamp((int)GetPrivateProfileIntW(sec, key, def, g_iniPath), lo, hi);
+}
+
+static void WriteInt(const wchar_t* sec, const wchar_t* key, int v) {
+    wchar_t buf[16]; swprintf(buf, 16, L"%d", v);
+    WritePrivateProfileStringW(sec, key, buf, g_iniPath);
+}
+
+static void SaveConfig() {
+    const Config& c = g_cfg;
+    WritePrivateProfileStringW(L"Display", L"units", c.bits ? L"bits" : L"bytes", g_iniPath);
+    WriteInt(L"Display", L"interval_ms", c.interval);
+    WriteInt(L"Display", L"one_line", c.oneLine);
+    WriteInt(L"Display", L"arrows", c.arrows);
+    WriteInt(L"Display", L"offset_px", c.offset);
+    WritePrivateProfileStringW(L"Font", L"name", c.font, g_iniPath);
+    WriteInt(L"Font", L"size_pt", c.fontPt);
+    WriteInt(L"Font", L"bold", c.bold);
+    WritePrivateProfileStringW(L"Colors", L"auto", c.autoColor ? L"1" : L"0", g_iniPath);
+    WriteColor(L"text", c.text);
+    WriteColor(L"download", c.down);
+    WriteColor(L"upload", c.up);
+    g_iniTime = IniWriteTime();
+}
+
+static void LoadConfig() {
+    Config d;   // defaults
+    Config& c = g_cfg;
+    wchar_t buf[LF_FACESIZE];
+    GetPrivateProfileStringW(L"Display", L"units", L"bytes", buf, LF_FACESIZE, g_iniPath);
+    c.bits     = _wcsicmp(buf, L"bits") == 0;
+    c.interval = ReadInt(L"Display", L"interval_ms", d.interval, 250, 10000);
+    c.oneLine  = ReadInt(L"Display", L"one_line", d.oneLine, 0, 1) != 0;
+    c.arrows   = ReadInt(L"Display", L"arrows", d.arrows, 0, 1) != 0;
+    c.offset   = ReadInt(L"Display", L"offset_px", d.offset, 0, 3000);
+    GetPrivateProfileStringW(L"Font", L"name", d.font, c.font, LF_FACESIZE, g_iniPath);
+    c.fontPt   = ReadInt(L"Font", L"size_pt", d.fontPt, 6, 24);
+    c.bold     = ReadInt(L"Font", L"bold", d.bold, 0, 1) != 0;
+    c.autoColor = ReadInt(L"Colors", L"auto", d.autoColor, 0, 1) != 0;
+    c.text     = ReadColor(L"text", d.text);
+    c.down     = ReadColor(L"download", d.down);
+    c.up       = ReadColor(L"upload", d.up);
+
+    if (GetFileAttributesW(g_iniPath) == INVALID_FILE_ATTRIBUTES) SaveConfig();  // first run
+    g_iniTime = IniWriteTime();
+}
+
+// ============================================================ globals
 
 static HINSTANCE g_inst;
 static HWND      g_ctrl;               // hidden top-level window: timers, menu, messages
 static HWND      g_hwnd;               // the widget, child of the taskbar
+static HWND      g_settings;           // settings window, when open
 static UINT      g_msgTaskbarCreated;  // sent when Explorer restarts
 static ULONG64   g_lastIn, g_lastOut;
 static ULONGLONG g_lastTick;
 static double    g_down, g_up;         // bytes per second
 static int       g_w = 0, g_h = 0;     // widget size in physical pixels
+static bool      g_relayout = true;    // font/units changed: re-measure the widget
 
-// ---------- network counters ----------
+// ============================================================ network counters
+
 static bool ReadCounters(ULONG64& in, ULONG64& out) {
     PMIB_IF_TABLE2 t = nullptr;
     if (GetIfTable2(&t) != NO_ERROR) return false;
@@ -64,16 +184,39 @@ static bool ReadCounters(ULONG64& in, ULONG64& out) {
     return true;
 }
 
-static std::wstring FormatSpeed(double bps) {
+static void Sample() {
+    ULONG64 in, out;
+    if (!ReadCounters(in, out)) return;
+    ULONGLONG now = GetTickCount64();
+    double dt = (now - g_lastTick) / 1000.0;
+    if (dt > 0 && g_lastTick) {
+        // Counters may shrink when an adapter goes down — clamp to zero.
+        g_down = in  >= g_lastIn  ? (in  - g_lastIn)  / dt : 0;
+        g_up   = out >= g_lastOut ? (out - g_lastOut) / dt : 0;
+    }
+    g_lastIn = in; g_lastOut = out; g_lastTick = now;
+}
+
+static std::wstring FormatSpeed(double bytesPerSec) {
     wchar_t buf[32];
-    if (bps < 1024.0)                    swprintf(buf, 32, L"%.0f B/s", bps);
-    else if (bps < 1024.0 * 1024)        swprintf(buf, 32, L"%.1f KB/s", bps / 1024.0);
-    else if (bps < 1024.0 * 1024 * 1024) swprintf(buf, 32, L"%.1f MB/s", bps / (1024.0 * 1024));
-    else                                 swprintf(buf, 32, L"%.2f GB/s", bps / (1024.0 * 1024 * 1024));
+    if (g_cfg.bits) {
+        double v = bytesPerSec * 8;   // network speeds in bits use base 1000
+        if (v < 1e3)      swprintf(buf, 32, L"%.0f bit/s", v);
+        else if (v < 1e6) swprintf(buf, 32, L"%.1f Kbit/s", v / 1e3);
+        else if (v < 1e9) swprintf(buf, 32, L"%.1f Mbit/s", v / 1e6);
+        else              swprintf(buf, 32, L"%.2f Gbit/s", v / 1e9);
+    } else {
+        double v = bytesPerSec;
+        if (v < 1024.0)                    swprintf(buf, 32, L"%.0f B/s", v);
+        else if (v < 1024.0 * 1024)        swprintf(buf, 32, L"%.1f KB/s", v / 1024.0);
+        else if (v < 1024.0 * 1024 * 1024) swprintf(buf, 32, L"%.1f MB/s", v / (1024.0 * 1024));
+        else                               swprintf(buf, 32, L"%.2f GB/s", v / (1024.0 * 1024 * 1024));
+    }
     return buf;
 }
 
-// ---------- theme / autostart ----------
+// ============================================================ theme / autostart
+
 static bool TaskbarIsLight() {
     DWORD v = 0, sz = sizeof(v);
     RegGetValueW(HKEY_CURRENT_USER,
@@ -102,11 +245,47 @@ static void SetAutostart(bool on) {
     RegCloseKey(k);
 }
 
-// ---------- rendering (per-pixel alpha) ----------
-static int Scale(int v) {
+// ============================================================ layout + rendering
+
+static UINT TaskbarDpi() {
     HWND ref = g_hwnd ? g_hwnd : FindWindowW(L"Shell_TrayWnd", nullptr);
-    UINT dpi = ref ? GetDpiForWindow(ref) : 96;
-    return MulDiv(v, dpi ? dpi : 96, 96);
+    UINT dpi = ref ? GetDpiForWindow(ref) : 0;
+    return dpi ? dpi : 96;
+}
+static int Scale(int v) { return MulDiv(v, TaskbarDpi(), 96); }
+
+// Fonts for the widget. Falls back to Segoe UI if the chosen font isn't usable by GDI+.
+struct WidgetFonts {
+    FontFamily* fam; Font* text; Font* arrow;
+    WidgetFonts() {
+        fam = new FontFamily(g_cfg.font);
+        if (fam->GetLastStatus() != Ok) { delete fam; fam = new FontFamily(L"Segoe UI"); }
+        REAL px = g_cfg.fontPt * TaskbarDpi() / 72.0f;
+        text  = new Font(fam, px, g_cfg.bold ? FontStyleBold : FontStyleRegular, UnitPixel);
+        arrow = new Font(fam, px, FontStyleBold, UnitPixel);
+    }
+    ~WidgetFonts() { delete arrow; delete text; delete fam; }
+};
+
+struct Metrics { float arrowW, textW, lineH, gap; };
+static Metrics g_m;
+
+static void Measure() {
+    HDC dc = GetDC(nullptr);
+    {
+        Graphics g(dc);
+        g.SetTextRenderingHint(TextRenderingHintAntiAliasGridFit);
+        WidgetFonts f;
+        RectF box;
+        // Widest text each unit system can produce.
+        g.MeasureString(g_cfg.bits ? L"999.9 Mbit/s" : L"1023.9 KB/s", -1, f.text, PointF(0, 0), &box);
+        g_m.textW = box.Width;
+        g_m.lineH = f.text->GetHeight(&g);
+        g.MeasureString(L"↓", -1, f.arrow, PointF(0, 0), &box);
+        g_m.arrowW = g_cfg.arrows ? box.Width : 0;
+        g_m.gap = (float)Scale(8);
+    }
+    ReleaseDC(nullptr, dc);
 }
 
 static void Render() {
@@ -127,32 +306,42 @@ static void Render() {
     {
         Graphics g(mem);
         g.SetTextRenderingHint(TextRenderingHintAntiAliasGridFit);
-        g.SetSmoothingMode(SmoothingModeAntiAlias);
         // Almost-transparent background so the window still catches mouse clicks.
         g.Clear(Color(1, 0, 0, 0));
 
-        bool light = TaskbarIsLight();
-        Color text = light ? Color(255, 20, 20, 20) : Color(255, 240, 240, 240);
-        Color down = light ? Color(255, 0, 120, 60) : Color(255, 90, 220, 140);
-        Color up   = light ? Color(255, 0, 90, 190) : Color(255, 110, 170, 255);
+        auto toColor = [](COLORREF c) { return Color(255, GetRValue(c), GetGValue(c), GetBValue(c)); };
+        Color text, down, up;
+        if (g_cfg.autoColor) {
+            bool light = TaskbarIsLight();
+            text = light ? Color(255, 20, 20, 20) : Color(255, 240, 240, 240);
+            down = light ? Color(255, 0, 120, 60) : Color(255, 90, 220, 140);
+            up   = light ? Color(255, 0, 90, 190) : Color(255, 110, 170, 255);
+        } else {
+            text = toColor(g_cfg.text); down = toColor(g_cfg.down); up = toColor(g_cfg.up);
+        }
 
-        float px = (float)Scale(12);
-        FontFamily fam(L"Segoe UI");
-        Font font(&fam, px, FontStyleRegular, UnitPixel);
-        Font bold(&fam, px, FontStyleBold, UnitPixel);
+        WidgetFonts f;
         SolidBrush tb(text), db(down), ub(up);
-
-        float lineH = px * 1.3f;
-        float top = (g_h - lineH * 2) / 2.0f;
         StringFormat right; right.SetAlignment(StringAlignmentFar);
-        RectF r1(0, top, (REAL)g_w - Scale(2), lineH);
-        RectF r2(0, top + lineH, (REAL)g_w - Scale(2), lineH);
-
         std::wstring sd = FormatSpeed(g_down), su = FormatSpeed(g_up);
-        g.DrawString(L"↓", -1, &bold, PointF((REAL)Scale(2), top), &db);
-        g.DrawString(L"↑", -1, &bold, PointF((REAL)Scale(2), top + lineH), &ub);
-        g.DrawString(sd.c_str(), -1, &font, r1, &right, &tb);
-        g.DrawString(su.c_str(), -1, &font, r2, &right, &tb);
+
+        float pad = (float)Scale(2);
+        float blockW = g_m.arrowW + g_m.textW + pad;
+        auto block = [&](float x, float y, const wchar_t* arrow, SolidBrush& ab, const std::wstring& s) {
+            if (g_cfg.arrows) g.DrawString(arrow, -1, f.arrow, PointF(x, y), &ab);
+            RectF r(x, y, blockW, g_m.lineH);
+            g.DrawString(s.c_str(), -1, f.text, r, &right, &tb);
+        };
+
+        if (g_cfg.oneLine) {
+            float y = (g_h - g_m.lineH) / 2;
+            block(pad, y, L"↓", db, sd);
+            block(pad + blockW + g_m.gap, y, L"↑", ub, su);
+        } else {
+            float top = (g_h - g_m.lineH * 2) / 2;
+            block(pad, top, L"↓", db, sd);
+            block(pad, top + g_m.lineH, L"↑", ub, su);
+        }
     }
 
     POINT src{0, 0};
@@ -166,21 +355,27 @@ static void Render() {
     ReleaseDC(nullptr, screen);
 }
 
-// ---------- widget window (child of the taskbar) ----------
+// ============================================================ widget window (child of the taskbar)
+
 static void Reposition();
 
-// Make sure the widget exists and lives inside the current taskbar window.
+// Make sure the widget exists and is owned by the current taskbar window.
+// An owned window always stays above its owner and follows its topmost state,
+// so the widget is above the taskbar when the taskbar is visible and goes
+// below fullscreen apps together with it. (A true child window of the taskbar
+// gets lost whenever Explorer or Start11 repaint the taskbar.)
 // Explorer restarts destroy it together with the old taskbar; we recreate it.
 static void EnsureOverlay() {
     HWND tray = FindWindowW(L"Shell_TrayWnd", nullptr);
     if (!tray) return;
-    if (g_hwnd && IsWindow(g_hwnd) && GetParent(g_hwnd) == tray) return;
+    if (g_hwnd && IsWindow(g_hwnd) && GetWindow(g_hwnd, GW_OWNER) == tray) return;
 
     if (g_hwnd && IsWindow(g_hwnd)) DestroyWindow(g_hwnd);
     g_hwnd = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
-                             kOverlayClass, L"ShowSpeed", WS_CHILD | WS_CLIPSIBLINGS,
+                             kOverlayClass, L"ShowSpeed", WS_POPUP,
                              0, 0, 1, 1, tray, nullptr, g_inst, nullptr);
-    g_w = g_h = 0;   // force layout + redraw
+    g_w = g_h = 0;
+    g_relayout = true;
     Reposition();
 }
 
@@ -188,43 +383,342 @@ static void Reposition() {
     HWND tray = FindWindowW(L"Shell_TrayWnd", nullptr);
     if (!tray || !g_hwnd || !IsWindow(g_hwnd)) return;
 
+    if (g_relayout) { Measure(); g_relayout = false; g_w = 0; }
+
     RECT tb; GetWindowRect(tray, &tb);
     RECT notify = tb;
     HWND n = FindWindowExW(tray, nullptr, L"TrayNotifyWnd", nullptr);
     if (n) GetWindowRect(n, &notify);
     else   notify.left = tb.right - Scale(260);
 
-    int w = Scale(92);
-    int h = std::min<int>(tb.bottom - tb.top, Scale(44));
-    POINT p{notify.left - w - Scale(4), tb.top + ((tb.bottom - tb.top) - h) / 2};
-    ScreenToClient(tray, &p);   // child windows use parent-client coordinates
+    float pad = (float)Scale(2);
+    float blockW = g_m.arrowW + g_m.textW + pad;
+    int w = (int)ceilf(g_cfg.oneLine ? pad + blockW * 2 + g_m.gap + pad : pad + blockW + pad);
+    int h = tb.bottom - tb.top;
+    POINT p{notify.left - w - Scale(g_cfg.offset), tb.top};
+
+    // Mirror the taskbar's topmost state (Explorer drops it for fullscreen apps).
+    bool trayTop = (GetWindowLongW(tray, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
+    bool ourTop  = (GetWindowLongW(g_hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
+
+    // Should never happen for an owned window, but be safe: are we below the taskbar?
+    bool below = false;
+    for (HWND x = GetWindow(g_hwnd, GW_HWNDPREV); x; x = GetWindow(x, GW_HWNDPREV))
+        if (x == tray) { below = true; break; }
 
     RECT cur; GetWindowRect(g_hwnd, &cur);
-    POINT cp{cur.left, cur.top}; ScreenToClient(tray, &cp);
     bool resized = w != g_w || h != g_h;
-    bool moved   = cp.x != p.x || cp.y != p.y;
+    bool moved   = cur.left != p.x || cur.top != p.y;
     bool hidden  = !IsWindowVisible(g_hwnd);
-    bool covered = GetWindow(tray, GW_CHILD) != g_hwnd;   // a sibling is drawn above us
-    if (!resized && !moved && !hidden && !covered) return;
+    if (!resized && !moved && !hidden && trayTop == ourTop && !below) return;
 
     g_w = w; g_h = h;
     if (resized || hidden) Render();   // draw before showing, so no blank frame
-    SetWindowPos(g_hwnd, HWND_TOP, p.x, p.y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    if (trayTop != ourTop)
+        SetWindowPos(g_hwnd, trayTop ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    HWND after = nullptr;   // keep z-order
+    if (below || trayTop != ourTop) {
+        // Sit directly above the taskbar: insert right under whatever is above it.
+        HWND prev = GetWindow(tray, GW_HWNDPREV);
+        if (prev == g_hwnd) prev = GetWindow(prev, GW_HWNDPREV);
+        after = prev ? prev : (trayTop ? HWND_TOPMOST : HWND_TOP);
+    }
+    UINT flags = SWP_NOACTIVATE | SWP_SHOWWINDOW | (after ? 0 : SWP_NOZORDER);
+    SetWindowPos(g_hwnd, after, p.x, p.y, w, h, flags);
 }
+
+// Call after any setting changed: re-measure, redraw, restart the timer.
+static void ApplyConfig() {
+    g_relayout = true;
+    Reposition();
+    Render();
+    SetTimer(g_ctrl, TIMER_SPEED, g_cfg.interval, nullptr);
+}
+
+// ============================================================ settings window
+
+enum {
+    IDC_BYTES = 200, IDC_BITS, IDC_INTERVAL, IDC_FONT, IDC_ONELINE, IDC_ARROWS,
+    IDC_AUTOCOLOR, IDC_COL_TEXT, IDC_COL_DOWN, IDC_COL_UP, IDC_OFFSET, IDC_OFFSET_SPIN,
+    IDC_AUTOSTART, IDC_OPENINI, IDC_RESET, IDC_CLOSE
+};
+
+static const int kIntervals[] = {500, 1000, 2000, 5000};
+static HFONT g_uiFont;
+static bool  g_filling;   // true while we set control values ourselves
+
+static std::wstring FontLabel() {
+    wchar_t buf[96];
+    swprintf(buf, 96, L"%s, %d pt%s", g_cfg.font, g_cfg.fontPt, g_cfg.bold ? L", жирный" : L"");
+    return buf;
+}
+
+static void FillSettings(HWND w) {
+    g_filling = true;
+    CheckRadioButton(w, IDC_BYTES, IDC_BITS, g_cfg.bits ? IDC_BITS : IDC_BYTES);
+    HWND cb = GetDlgItem(w, IDC_INTERVAL);
+    int sel = 1;
+    for (int i = 0; i < 4; ++i) if (kIntervals[i] == g_cfg.interval) sel = i;
+    ComboBox_SetCurSel(cb, sel);
+    SetDlgItemTextW(w, IDC_FONT, FontLabel().c_str());
+    CheckDlgButton(w, IDC_ONELINE, g_cfg.oneLine);
+    CheckDlgButton(w, IDC_ARROWS, g_cfg.arrows);
+    CheckDlgButton(w, IDC_AUTOCOLOR, g_cfg.autoColor);
+    for (int id : {IDC_COL_TEXT, IDC_COL_DOWN, IDC_COL_UP}) {
+        EnableWindow(GetDlgItem(w, id), !g_cfg.autoColor);
+        InvalidateRect(GetDlgItem(w, id), nullptr, TRUE);
+    }
+    SetDlgItemInt(w, IDC_OFFSET, g_cfg.offset, FALSE);
+    CheckDlgButton(w, IDC_AUTOSTART, AutostartEnabled());
+    g_filling = false;
+}
+
+static void Changed() { SaveConfig(); ApplyConfig(); }
+
+static bool PickColor(HWND owner, COLORREF& c) {
+    static COLORREF custom[16];
+    CHOOSECOLORW cc{sizeof(cc)};
+    cc.hwndOwner = owner;
+    cc.rgbResult = c;
+    cc.lpCustColors = custom;
+    cc.Flags = CC_FULLOPEN | CC_RGBINIT;
+    if (!ChooseColorW(&cc)) return false;
+    c = cc.rgbResult;
+    return true;
+}
+
+static bool PickFont(HWND owner) {
+    HDC dc = GetDC(owner);
+    LOGFONTW lf{};
+    lf.lfHeight = -MulDiv(g_cfg.fontPt, GetDeviceCaps(dc, LOGPIXELSY), 72);
+    lf.lfWeight = g_cfg.bold ? FW_BOLD : FW_NORMAL;
+    lf.lfCharSet = DEFAULT_CHARSET;
+    wcscpy_s(lf.lfFaceName, g_cfg.font);
+    ReleaseDC(owner, dc);
+
+    CHOOSEFONTW cf{sizeof(cf)};
+    cf.hwndOwner = owner;
+    cf.lpLogFont = &lf;
+    cf.Flags = CF_SCREENFONTS | CF_INITTOLOGFONTSTRUCT | CF_NOVERTFONTS | CF_LIMITSIZE;
+    cf.nSizeMin = 6;
+    cf.nSizeMax = 24;
+    if (!ChooseFontW(&cf)) return false;
+    wcscpy_s(g_cfg.font, lf.lfFaceName);
+    g_cfg.fontPt = std::clamp(cf.iPointSize / 10, 6, 24);
+    g_cfg.bold = lf.lfWeight >= FW_SEMIBOLD;
+    return true;
+}
+
+static void BuildSettings(HWND w) {
+    UINT dpi = GetDpiForWindow(w);
+    auto S = [dpi](int v) { return MulDiv(v, dpi, 96); };
+
+    NONCLIENTMETRICSW ncm{sizeof(ncm)};
+    SystemParametersInfoForDpi(SPI_GETNONCLIENTMETRICS, sizeof(ncm), &ncm, 0, dpi);
+    if (g_uiFont) DeleteObject(g_uiFont);
+    g_uiFont = CreateFontIndirectW(&ncm.lfMessageFont);
+
+    auto add = [&](const wchar_t* cls, const wchar_t* text, DWORD style, int id,
+                   int x, int y, int cw, int ch, DWORD ex = 0) {
+        HWND c = CreateWindowExW(ex, cls, text, WS_CHILD | WS_VISIBLE | style,
+                                 S(x), S(y), S(cw), S(ch), w, (HMENU)(INT_PTR)id, g_inst, nullptr);
+        SendMessageW(c, WM_SETFONT, (WPARAM)g_uiFont, FALSE);
+        return c;
+    };
+    const int L = 16, C = 150, CW = 258, RH = 30;
+    int y = 16;
+
+    add(L"STATIC", L"Единицы:", 0, -1, L, y + 3, 130, 20);
+    add(L"BUTTON", L"Байты (KB/s, MB/s)", BS_AUTORADIOBUTTON | WS_GROUP | WS_TABSTOP, IDC_BYTES, C, y, CW, 22);
+    y += 24;
+    add(L"BUTTON", L"Биты (Kbit/s, Mbit/s)", BS_AUTORADIOBUTTON, IDC_BITS, C, y, CW, 22);
+    y += RH + 4;
+
+    add(L"STATIC", L"Обновлять каждые:", 0, -1, L, y + 3, 130, 20);
+    HWND cb = add(WC_COMBOBOXW, L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP | WS_GROUP,
+                  IDC_INTERVAL, C, y, 120, 200);
+    for (const wchar_t* s : {L"0,5 секунды", L"1 секунду", L"2 секунды", L"5 секунд"})
+        ComboBox_AddString(cb, s);
+    y += RH + 4;
+
+    add(L"STATIC", L"Шрифт:", 0, -1, L, y + 4, 130, 20);
+    add(L"BUTTON", L"", BS_PUSHBUTTON | WS_TABSTOP, IDC_FONT, C, y, CW, 26);
+    y += RH + 4;
+
+    add(L"BUTTON", L"В одну строку", BS_AUTOCHECKBOX | WS_TABSTOP, IDC_ONELINE, C, y, CW, 22);
+    y += 26;
+    add(L"BUTTON", L"Показывать стрелки ↓ ↑", BS_AUTOCHECKBOX | WS_TABSTOP, IDC_ARROWS, C, y, CW, 22);
+    y += RH + 4;
+
+    add(L"STATIC", L"Цвета:", 0, -1, L, y + 3, 130, 20);
+    add(L"BUTTON", L"Авто (по теме Windows)", BS_AUTOCHECKBOX | WS_TABSTOP, IDC_AUTOCOLOR, C, y, CW, 22);
+    y += 28;
+    add(L"BUTTON", L"Текст",     BS_OWNERDRAW | WS_TABSTOP, IDC_COL_TEXT, C,       y, 76, 26);
+    add(L"BUTTON", L"Загрузка",  BS_OWNERDRAW | WS_TABSTOP, IDC_COL_DOWN, C + 80,  y, 92, 26);
+    add(L"BUTTON", L"Отдача",    BS_OWNERDRAW | WS_TABSTOP, IDC_COL_UP,   C + 176, y, 82, 26);
+    y += RH + 8;
+
+    add(L"STATIC", L"Отступ от трея, px:", 0, -1, L, y + 3, 130, 20);
+    HWND ed = add(L"EDIT", L"", ES_NUMBER | WS_BORDER | WS_TABSTOP, IDC_OFFSET, C, y, 70, 24);
+    HWND spin = CreateWindowExW(0, UPDOWN_CLASSW, nullptr,
+        WS_CHILD | WS_VISIBLE | UDS_SETBUDDYINT | UDS_ALIGNRIGHT | UDS_ARROWKEYS | UDS_NOTHOUSANDS,
+        0, 0, 0, 0, w, (HMENU)IDC_OFFSET_SPIN, g_inst, nullptr);
+    SendMessageW(spin, UDM_SETBUDDY, (WPARAM)ed, 0);
+    SendMessageW(spin, UDM_SETRANGE32, 0, 3000);
+    y += RH + 4;
+
+    add(L"BUTTON", L"Запускать при входе в Windows", BS_AUTOCHECKBOX | WS_TABSTOP, IDC_AUTOSTART, L, y, 300, 22);
+    y += RH + 10;
+
+    add(L"BUTTON", L"Открыть config.ini", BS_PUSHBUTTON | WS_TABSTOP, IDC_OPENINI, L, y, 130, 28);
+    add(L"BUTTON", L"Сбросить",           BS_PUSHBUTTON | WS_TABSTOP, IDC_RESET,   C + CW - 210, y, 100, 28);
+    add(L"BUTTON", L"Закрыть",            BS_DEFPUSHBUTTON | WS_TABSTOP, IDC_CLOSE, C + CW - 100, y, 100, 28);
+    y += 28 + 16;
+
+    // Size the window so the client area fits the controls.
+    RECT r{0, 0, S(C + CW + L), S(y)};
+    AdjustWindowRectExForDpi(&r, GetWindowLongW(w, GWL_STYLE), FALSE, GetWindowLongW(w, GWL_EXSTYLE), dpi);
+    SetWindowPos(w, nullptr, 0, 0, r.right - r.left, r.bottom - r.top, SWP_NOMOVE | SWP_NOZORDER);
+
+    FillSettings(w);
+}
+
+static void DrawColorButton(const DRAWITEMSTRUCT* d) {
+    COLORREF c = d->CtlID == IDC_COL_TEXT ? g_cfg.text : d->CtlID == IDC_COL_DOWN ? g_cfg.down : g_cfg.up;
+    bool enabled = !(d->itemState & ODS_DISABLED);
+    RECT r = d->rcItem;
+    FillRect(d->hDC, &r, GetSysColorBrush(COLOR_BTNFACE));
+    DrawEdge(d->hDC, &r, (d->itemState & ODS_SELECTED) ? EDGE_SUNKEN : EDGE_RAISED, BF_RECT | BF_ADJUST);
+
+    // Colour swatch on the left, caption on the right.
+    int sw = (r.bottom - r.top) - 6;
+    RECT s{r.left + 3, r.top + 3, r.left + 3 + sw, r.bottom - 3};
+    HBRUSH b = CreateSolidBrush(enabled ? c : GetSysColor(COLOR_BTNSHADOW));
+    FillRect(d->hDC, &s, b);
+    DeleteObject(b);
+    FrameRect(d->hDC, &s, GetSysColorBrush(COLOR_WINDOWFRAME));
+
+    wchar_t text[32]; GetWindowTextW(d->hwndItem, text, 32);
+    RECT t{s.right + 4, r.top, r.right, r.bottom};
+    SetBkMode(d->hDC, TRANSPARENT);
+    SetTextColor(d->hDC, GetSysColor(enabled ? COLOR_BTNTEXT : COLOR_GRAYTEXT));
+    HGDIOBJ of = SelectObject(d->hDC, g_uiFont);
+    DrawTextW(d->hDC, text, -1, &t, DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS);
+    SelectObject(d->hDC, of);
+    if (d->itemState & ODS_FOCUS) { RECT f = d->rcItem; InflateRect(&f, -3, -3); DrawFocusRect(d->hDC, &f); }
+}
+
+static LRESULT CALLBACK SettingsProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+    case WM_CREATE:
+        BuildSettings(w);
+        return 0;
+    case WM_CTLCOLORSTATIC:
+        SetBkMode((HDC)wp, TRANSPARENT);
+        return (LRESULT)GetSysColorBrush(COLOR_BTNFACE);
+    case WM_DRAWITEM:
+        DrawColorButton((const DRAWITEMSTRUCT*)lp);
+        return TRUE;
+    case WM_COMMAND: {
+        if (g_filling) return 0;
+        int id = LOWORD(wp), code = HIWORD(wp);
+        switch (id) {
+        case IDC_BYTES: case IDC_BITS:
+            g_cfg.bits = IsDlgButtonChecked(w, IDC_BITS) == BST_CHECKED; Changed(); break;
+        case IDC_INTERVAL:
+            if (code == CBN_SELCHANGE) {
+                int i = ComboBox_GetCurSel(GetDlgItem(w, IDC_INTERVAL));
+                if (i >= 0 && i < 4) { g_cfg.interval = kIntervals[i]; Changed(); }
+            }
+            break;
+        case IDC_FONT:
+            if (PickFont(w)) { SetDlgItemTextW(w, IDC_FONT, FontLabel().c_str()); Changed(); }
+            break;
+        case IDC_ONELINE: g_cfg.oneLine = IsDlgButtonChecked(w, id) == BST_CHECKED; Changed(); break;
+        case IDC_ARROWS:  g_cfg.arrows  = IsDlgButtonChecked(w, id) == BST_CHECKED; Changed(); break;
+        case IDC_AUTOCOLOR:
+            g_cfg.autoColor = IsDlgButtonChecked(w, id) == BST_CHECKED;
+            FillSettings(w); Changed();
+            break;
+        case IDC_COL_TEXT: if (PickColor(w, g_cfg.text)) { InvalidateRect((HWND)lp, nullptr, TRUE); Changed(); } break;
+        case IDC_COL_DOWN: if (PickColor(w, g_cfg.down)) { InvalidateRect((HWND)lp, nullptr, TRUE); Changed(); } break;
+        case IDC_COL_UP:   if (PickColor(w, g_cfg.up))   { InvalidateRect((HWND)lp, nullptr, TRUE); Changed(); } break;
+        case IDC_OFFSET:
+            if (code == EN_CHANGE) {
+                BOOL ok; UINT v = GetDlgItemInt(w, IDC_OFFSET, &ok, FALSE);
+                if (ok) { g_cfg.offset = std::min<UINT>(v, 3000); Changed(); }
+            }
+            break;
+        case IDC_AUTOSTART: SetAutostart(IsDlgButtonChecked(w, id) == BST_CHECKED); break;
+        case IDC_OPENINI:   ShellExecuteW(w, L"open", L"notepad.exe", g_iniPath, nullptr, SW_SHOWNORMAL); break;
+        case IDC_RESET:     g_cfg = Config(); FillSettings(w); Changed(); break;
+        case IDC_CLOSE: case IDCANCEL: DestroyWindow(w); break;
+        }
+        return 0;
+    }
+    case WM_DPICHANGED: {
+        // Rebuild the controls at the new scale.
+        for (HWND c = GetWindow(w, GW_CHILD); c; c = GetWindow(w, GW_CHILD)) DestroyWindow(c);
+        RECT* r = (RECT*)lp;
+        SetWindowPos(w, nullptr, r->left, r->top, r->right - r->left, r->bottom - r->top, SWP_NOZORDER);
+        BuildSettings(w);
+        return 0;
+    }
+    case WM_CLOSE:
+        DestroyWindow(w);
+        return 0;
+    case WM_DESTROY:
+        g_settings = nullptr;
+        return 0;
+    }
+    return DefWindowProcW(w, msg, wp, lp);
+}
+
+static void OpenSettings() {
+    if (g_settings) {
+        ShowWindow(g_settings, SW_RESTORE);
+        SetForegroundWindow(g_settings);
+        return;
+    }
+    POINT pt; GetCursorPos(&pt);
+    g_settings = CreateWindowExW(0, kSettingsClass, L"ShowSpeed — настройки",
+                                 WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
+                                 CW_USEDEFAULT, CW_USEDEFAULT, 400, 500,
+                                 nullptr, nullptr, g_inst, nullptr);
+    // Place it above the taskbar, near the widget, fully on screen.
+    RECT r; GetWindowRect(g_settings, &r);
+    MONITORINFO mi{sizeof(mi)};
+    GetMonitorInfoW(MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST), &mi);
+    int ww = r.right - r.left, wh = r.bottom - r.top;
+    int x = std::clamp<int>(pt.x - ww / 2, mi.rcWork.left, mi.rcWork.right - ww);
+    int y = mi.rcWork.bottom - wh - 12;
+    SetWindowPos(g_settings, nullptr, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER);
+    ShowWindow(g_settings, SW_SHOW);
+    SetForegroundWindow(g_settings);
+}
+
+// ============================================================ menu + widget proc
 
 static void ShowMenu() {
     HMENU m = CreatePopupMenu();
+    AppendMenuW(m, MF_STRING, CMD_SETTINGS, L"Настройки…");
     AppendMenuW(m, MF_STRING | (AutostartEnabled() ? MF_CHECKED : 0), CMD_AUTOSTART,
                 L"Запускать при входе в Windows");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING, CMD_EXIT, L"Выход");
+    SetMenuDefaultItem(m, CMD_SETTINGS, FALSE);
     POINT p; GetCursorPos(&p);
     SetForegroundWindow(g_ctrl);
     int cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN,
                              p.x, p.y, 0, g_ctrl, nullptr);
     PostMessageW(g_ctrl, WM_NULL, 0, 0);
     DestroyMenu(m);
-    if (cmd == CMD_AUTOSTART) SetAutostart(!AutostartEnabled());
+    if (cmd == CMD_SETTINGS) OpenSettings();
+    else if (cmd == CMD_AUTOSTART) {
+        SetAutostart(!AutostartEnabled());
+        if (g_settings) FillSettings(g_settings);
+    }
     else if (cmd == CMD_EXIT) DestroyWindow(g_ctrl);
 }
 
@@ -232,6 +726,9 @@ static LRESULT CALLBACK OverlayProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case WM_RBUTTONUP:
         ShowMenu();
+        return 0;
+    case WM_LBUTTONDBLCLK:
+        OpenSettings();
         return 0;
     case WM_MOUSEACTIVATE:
         return MA_NOACTIVATE;
@@ -242,37 +739,38 @@ static LRESULT CALLBACK OverlayProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     return DefWindowProcW(h, msg, wp, lp);
 }
 
-static void Sample() {
-    ULONG64 in, out;
-    if (!ReadCounters(in, out)) return;
-    ULONGLONG now = GetTickCount64();
-    double dt = (now - g_lastTick) / 1000.0;
-    if (dt > 0 && g_lastTick) {
-        // Counters may shrink when an adapter goes down — clamp to zero.
-        g_down = in  >= g_lastIn  ? (in  - g_lastIn)  / dt : 0;
-        g_up   = out >= g_lastOut ? (out - g_lastOut) / dt : 0;
-    }
-    g_lastIn = in; g_lastOut = out; g_lastTick = now;
-}
+// ============================================================ controller window (hidden, top-level)
 
-// ---------- controller window (hidden, top-level) ----------
 static LRESULT CALLBACK CtrlProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     if (msg == g_msgTaskbarCreated && msg != 0) {
         EnsureOverlay();
         return 0;
     }
     switch (msg) {
+    case WM_APP_SETTINGS:
+        OpenSettings();
+        return 0;
     case WM_TIMER:
         if (wp == TIMER_SPEED) { Sample(); Render(); }
-        else if (wp == TIMER_POS) { EnsureOverlay(); Reposition(); }
+        else if (wp == TIMER_POS) {
+            EnsureOverlay();
+            Reposition();
+            // config.ini edited by hand? Reload it.
+            FILETIME t = IniWriteTime();
+            if (CompareFileTime(&t, &g_iniTime) != 0) {
+                LoadConfig();
+                ApplyConfig();
+                if (g_settings) FillSettings(g_settings);
+            }
+        }
         return 0;
     case WM_DPICHANGED:
     case WM_DISPLAYCHANGE:
     case WM_SETTINGCHANGE:
-        g_w = g_h = 0;   // force re-layout and redraw (DPI, resolution, theme)
-        Reposition(); Render();
+        ApplyConfig();   // DPI, resolution or theme changed
         return 0;
     case WM_DESTROY:
+        if (g_settings) DestroyWindow(g_settings);
         if (g_hwnd && IsWindow(g_hwnd)) DestroyWindow(g_hwnd);
         PostQuitMessage(0);
         return 0;
@@ -282,11 +780,25 @@ static LRESULT CALLBACK CtrlProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
 
 int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int) {
     HANDLE mutex = CreateMutexW(nullptr, TRUE, L"Local\\ShowSpeedSingleInstance");
-    if (GetLastError() == ERROR_ALREADY_EXISTS) return 0;
+    if (GetLastError() == ERROR_ALREADY_EXISTS) {
+        // Already running: launching it again opens the settings window.
+        if (HWND other = FindWindowW(kCtrlClass, nullptr)) {
+            DWORD pid = 0; GetWindowThreadProcessId(other, &pid);
+            AllowSetForegroundWindow(pid);
+            PostMessageW(other, WM_APP_SETTINGS, 0, 0);
+        }
+        return 0;
+    }
 
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     g_inst = hi;
     g_msgTaskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
+
+    INITCOMMONCONTROLSEX icc{sizeof(icc), ICC_STANDARD_CLASSES | ICC_UPDOWN_CLASS};
+    InitCommonControlsEx(&icc);
+
+    InitIniPath();
+    LoadConfig();
 
     GdiplusStartupInput gsi;
     ULONG_PTR gdiToken;
@@ -296,7 +808,11 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int) {
     wc.hInstance = hi;
     wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
     wc.lpfnWndProc = CtrlProc;    wc.lpszClassName = kCtrlClass;    RegisterClassW(&wc);
+    wc.style = CS_DBLCLKS;
     wc.lpfnWndProc = OverlayProc; wc.lpszClassName = kOverlayClass; RegisterClassW(&wc);
+    wc.style = 0;
+    wc.hbrBackground = GetSysColorBrush(COLOR_BTNFACE);
+    wc.lpfnWndProc = SettingsProc; wc.lpszClassName = kSettingsClass; RegisterClassW(&wc);
 
     // Hidden top-level window: never shown, but receives broadcasts like TaskbarCreated.
     g_ctrl = CreateWindowExW(WS_EX_TOOLWINDOW, kCtrlClass, L"ShowSpeed", WS_POPUP,
@@ -304,16 +820,18 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int) {
 
     Sample();
     EnsureOverlay();
-    SetTimer(g_ctrl, TIMER_SPEED, 1000, nullptr);
-    SetTimer(g_ctrl, TIMER_POS, 500, nullptr);   // follow the tray, recover after Explorer restarts
+    SetTimer(g_ctrl, TIMER_SPEED, g_cfg.interval, nullptr);
+    SetTimer(g_ctrl, TIMER_POS, 500, nullptr);   // follow the tray, recover, watch config.ini
 
     MSG m;
     while (GetMessageW(&m, nullptr, 0, 0)) {
+        if (g_settings && IsDialogMessageW(g_settings, &m)) continue;   // Tab, Enter, Esc
         TranslateMessage(&m);
         DispatchMessageW(&m);
     }
 
     GdiplusShutdown(gdiToken);
+    if (g_uiFont) DeleteObject(g_uiFont);
     if (mutex) CloseHandle(mutex);
     return 0;
 }
