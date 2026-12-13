@@ -193,9 +193,9 @@ static void LoadConfig() {
     c.oneLine  = ReadInt(L"Display", L"one_line", d.oneLine, 0, 1) != 0;
     c.arrows   = ReadInt(L"Display", L"arrows", d.arrows, 0, 1) != 0;
     c.offset   = ReadInt(L"Display", L"offset_px", d.offset, 0, 3000);
-    // Older versions had background=taskbar (solid); treat it as 70%.
+    // Older versions had background=taskbar (solid); keep it solid.
     GetPrivateProfileStringW(L"Display", L"background", L"", buf, LF_FACESIZE, g_iniPath);
-    int oldDefault = _wcsicmp(buf, L"taskbar") == 0 ? 70 : d.bgOpacity;
+    int oldDefault = _wcsicmp(buf, L"taskbar") == 0 ? 100 : d.bgOpacity;
     c.bgOpacity = ReadInt(L"Display", L"background_opacity", oldDefault, 0, 100);
     GetPrivateProfileStringW(L"Font", L"name", d.font, c.font, LF_FACESIZE, g_iniPath);
     c.fontPt   = ReadInt(L"Font", L"size_pt", d.fontPt, 6, 24);
@@ -325,7 +325,12 @@ struct WidgetFonts {
     ~WidgetFonts() { delete arrow; delete text; delete fam; }
 };
 
-struct Metrics { float arrowW, textW, lineH, gap; };
+struct Metrics {
+    float px;             // font size in pixels
+    float arrowW;         // room for the ↓/↑ triangle (0 when arrows are off)
+    float textW, lineH, gap;
+    float fadeL, fadeR;   // soft background edges (0 when there is no background)
+};
 static Metrics g_m;
 
 static void Measure() {
@@ -339,9 +344,12 @@ static void Measure() {
         g.MeasureString(g_cfg.bits ? L"999.9 Mbit/s" : L"1023.9 KB/s", -1, f.text, PointF(0, 0), &box);
         g_m.textW = box.Width;
         g_m.lineH = f.text->GetHeight(&g);
-        g.MeasureString(L"↓", -1, f.arrow, PointF(0, 0), &box);
-        g_m.arrowW = g_cfg.arrows ? box.Width : 0;
+        g_m.px = f.text->GetSize();
+        g_m.arrowW = g_cfg.arrows ? roundf(g_m.px * 0.95f) : 0;
         g_m.gap = (float)Scale(8);
+        bool bg = g_cfg.bgOpacity > 0;
+        g_m.fadeL = bg ? (float)Scale(24) : 0;   // taskbar buttons fade out under the widget
+        g_m.fadeR = bg ? (float)Scale(6) : 0;    // blend into the tray area
     }
     ReleaseDC(nullptr, dc);
 }
@@ -359,11 +367,32 @@ static void SampleTaskbarColor() {
     RECT notify = tb;
     if (HWND n = FindWindowExW(tray, nullptr, L"TrayNotifyWnd", nullptr)) GetWindowRect(n, &notify);
     else notify.left = tb.right - Scale(260);
-    POINT pt{notify.left + Scale(1), tb.top + Scale(4)};   // below the 1px top border
-    HDC dc = GetDC(nullptr);
-    COLORREF c = GetPixel(dc, pt.x, pt.y);
-    ReleaseDC(nullptr, dc);
-    if (c == CLR_INVALID || c == g_bgColor) return;
+    // Average a thin vertical strip (below the 1px top border, above the bottom
+    // edge): one pixel is noisy on a translucent taskbar that shows the wallpaper.
+    int sw = std::max(2, Scale(3)), sh = std::max(4, (int)(tb.bottom - tb.top) - Scale(10));
+    int sx = notify.left + Scale(1), sy = tb.top + Scale(5);
+    HDC screen = GetDC(nullptr);
+    HDC mem = CreateCompatibleDC(screen);
+    BITMAPINFO bi{};
+    bi.bmiHeader.biSize = sizeof(bi.bmiHeader);
+    bi.bmiHeader.biWidth = sw; bi.bmiHeader.biHeight = -sh;
+    bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 32;
+    void* bits = nullptr;
+    HBITMAP bmp = CreateDIBSection(screen, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    HGDIOBJ old = SelectObject(mem, bmp);
+    BitBlt(mem, 0, 0, sw, sh, screen, sx, sy, SRCCOPY);
+    GdiFlush();
+    unsigned long long r = 0, gr = 0, b = 0;
+    const BYTE* px = (const BYTE*)bits;
+    for (int i = 0; i < sw * sh; ++i) { b += px[i*4]; gr += px[i*4+1]; r += px[i*4+2]; }
+    int n = sw * sh;
+    COLORREF c = RGB(r / n, gr / n, b / n);
+    SelectObject(mem, old); DeleteObject(bmp); DeleteDC(mem); ReleaseDC(nullptr, screen);
+    // Ignore tiny changes so the widget doesn't redraw on every bit of noise.
+    auto diff = [](COLORREF x, COLORREF y) {
+        return abs(GetRValue(x) - GetRValue(y)) + abs(GetGValue(x) - GetGValue(y)) + abs(GetBValue(x) - GetBValue(y));
+    };
+    if (diff(c, g_bgColor) < 6) return;
     g_bgColor = c;
     Render();
 }
@@ -389,11 +418,34 @@ static void Render() {
         Bitmap canvas(g_w, g_h, g_w * 4, PixelFormat32bppPARGB, (BYTE*)bits);
         Graphics g(&canvas);
         g.SetTextRenderingHint(TextRenderingHintAntiAliasGridFit);
+        g.SetSmoothingMode(SmoothingModeAntiAlias);
+        g.SetPixelOffsetMode(PixelOffsetModeHalf);
+        // Alpha 1 everywhere: invisible, but the window still catches mouse clicks.
+        g.Clear(Color(1, 0, 0, 0));
+
         // Background in the taskbar colour at the chosen opacity, so taskbar buttons
-        // sliding under the widget are dimmed or hidden. At 0 it stays almost
-        // transparent (alpha 1 still catches mouse clicks).
-        BYTE a = (BYTE)std::max(1, g_cfg.bgOpacity * 255 / 100);
-        g.Clear(Color(a, GetRValue(g_bgColor), GetGValue(g_bgColor), GetBValue(g_bgColor)));
+        // that reach the widget are dimmed or hidden. It fades in from the left, so
+        // buttons slide softly under it instead of being cut by a hard edge, and it
+        // leaves the taskbar's 1px top border visible.
+        if (g_cfg.bgOpacity > 0) {
+            BYTE a = (BYTE)(g_cfg.bgOpacity * 255 / 100);
+            BYTE r = GetRValue(g_bgColor), gg = GetGValue(g_bgColor), b = GetBValue(g_bgColor);
+            REAL top = 1, hh = (REAL)g_h - 1, W = (REAL)g_w;
+            REAL fl = g_m.fadeL, fr = g_m.fadeR;
+            // Ease-in curve: stays light at first, then closes in.
+            REAL factors[]   = {0.0f, 0.08f, 0.3f, 0.65f, 1.0f};
+            REAL positions[] = {0.0f, 0.25f, 0.5f, 0.75f, 1.0f};
+
+            LinearGradientBrush left(PointF(-0.5f, 0), PointF(fl + 0.5f, 0), Color(0, r, gg, b), Color(a, r, gg, b));
+            left.SetBlend(factors, positions, 5);
+            g.FillRectangle(&left, RectF(0, top, fl, hh));
+
+            SolidBrush body(Color(a, r, gg, b));
+            g.FillRectangle(&body, RectF(fl, top, W - fl - fr, hh));
+
+            LinearGradientBrush right(PointF(W - fr - 0.5f, 0), PointF(W + 0.5f, 0), Color(a, r, gg, b), Color(0, r, gg, b));
+            g.FillRectangle(&right, RectF(W - fr, top, fr, hh));
+        }
 
         auto toColor = [](COLORREF c) { return Color(255, GetRValue(c), GetGValue(c), GetBValue(c)); };
         Color text, down, up;
@@ -413,20 +465,30 @@ static void Render() {
 
         float pad = (float)Scale(2);
         float blockW = g_m.arrowW + g_m.textW + pad;
-        auto block = [&](float x, float y, const wchar_t* arrow, SolidBrush& ab, const std::wstring& s) {
-            if (g_cfg.arrows) g.DrawString(arrow, -1, f.arrow, PointF(x, y), &ab);
+        // Small filled triangle instead of the ↓/↑ glyph: crisp at any font and size.
+        auto triangle = [&](float x, float y, bool down, SolidBrush& ab) {
+            float tw = g_m.px * 0.62f, th = g_m.px * 0.40f;
+            float cx = x + tw / 2 + pad, cy = y + g_m.lineH * 0.54f;   // digit centre line
+            PointF pts[3];
+            if (down) { pts[0] = {cx - tw / 2, cy - th / 2}; pts[1] = {cx + tw / 2, cy - th / 2}; pts[2] = {cx, cy + th / 2}; }
+            else      { pts[0] = {cx - tw / 2, cy + th / 2}; pts[1] = {cx + tw / 2, cy + th / 2}; pts[2] = {cx, cy - th / 2}; }
+            g.FillPolygon(&ab, pts, 3);
+        };
+        auto block = [&](float x, float y, bool down, SolidBrush& ab, const std::wstring& s) {
+            if (g_cfg.arrows) triangle(x, y, down, ab);
             RectF r(x, y, blockW, g_m.lineH);
             g.DrawString(s.c_str(), -1, f.text, r, &right, &tb);
         };
 
+        float x0 = g_m.fadeL + pad;   // content starts after the soft left edge
         if (g_cfg.oneLine) {
             float y = (g_h - g_m.lineH) / 2;
-            block(pad, y, L"↓", db, sd);
-            block(pad + blockW + g_m.gap, y, L"↑", ub, su);
+            block(x0, y, true, db, sd);
+            block(x0 + blockW + g_m.gap, y, false, ub, su);
         } else {
             float top = (g_h - g_m.lineH * 2) / 2;
-            block(pad, top, L"↓", db, sd);
-            block(pad, top + g_m.lineH, L"↑", ub, su);
+            block(x0, top, true, db, sd);
+            block(x0, top + g_m.lineH, false, ub, su);
         }
     }
 
@@ -479,7 +541,8 @@ static void Reposition() {
 
     float pad = (float)Scale(2);
     float blockW = g_m.arrowW + g_m.textW + pad;
-    int w = (int)ceilf(g_cfg.oneLine ? pad + blockW * 2 + g_m.gap + pad : pad + blockW + pad);
+    float content = g_cfg.oneLine ? pad + blockW * 2 + g_m.gap + pad : pad + blockW + pad;
+    int w = (int)ceilf(g_m.fadeL + content + g_m.fadeR * 0.5f);
     int h = tb.bottom - tb.top;
     POINT p{notify.left - w - Scale(g_cfg.offset), tb.top};
 
@@ -660,6 +723,7 @@ static void BuildSettings(HWND w) {
         0, 0, 0, 0, w, (HMENU)IDC_OPAQUE_SPIN, g_inst, nullptr);
     SendMessageW(bgSpin, UDM_SETBUDDY, (WPARAM)bgEd, 0);
     SendMessageW(bgSpin, UDM_SETRANGE32, 0, 100);
+    SendMessageW(bgEd, EM_SETLIMITTEXT, 3, 0);
     add(L"STATIC", T(S_BG_HINT), 0, -1, C + 78, y + 3, CW - 78, 20);
     y += RH + 4;
 
@@ -670,6 +734,7 @@ static void BuildSettings(HWND w) {
         0, 0, 0, 0, w, (HMENU)IDC_OFFSET_SPIN, g_inst, nullptr);
     SendMessageW(spin, UDM_SETBUDDY, (WPARAM)ed, 0);
     SendMessageW(spin, UDM_SETRANGE32, 0, 3000);
+    SendMessageW(ed, EM_SETLIMITTEXT, 4, 0);
     y += RH + 4;
 
     add(L"BUTTON", T(S_AUTOSTART), BS_AUTOCHECKBOX | WS_TABSTOP, IDC_AUTOSTART, L, y, 300, 22);
@@ -760,7 +825,13 @@ static LRESULT CALLBACK SettingsProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
         case IDC_OPAQUE:
             if (code == EN_CHANGE) {
                 BOOL ok; UINT v = GetDlgItemInt(w, IDC_OPAQUE, &ok, FALSE);
-                if (ok) { g_cfg.bgOpacity = std::min<UINT>(v, 100); Changed(); SampleTaskbarColor(); }
+                if (ok) {
+                    g_cfg.bgOpacity = std::min<UINT>(v, 100);
+                    if (v > 100) {   // show the value that is actually used
+                        g_filling = true; SetDlgItemInt(w, IDC_OPAQUE, 100, FALSE); g_filling = false;
+                    }
+                    Changed(); SampleTaskbarColor();
+                }
             }
             break;
         case IDC_AUTOCOLOR:
@@ -773,7 +844,11 @@ static LRESULT CALLBACK SettingsProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
         case IDC_OFFSET:
             if (code == EN_CHANGE) {
                 BOOL ok; UINT v = GetDlgItemInt(w, IDC_OFFSET, &ok, FALSE);
-                if (ok) { g_cfg.offset = std::min<UINT>(v, 3000); Changed(); }
+                if (ok) {
+                    g_cfg.offset = std::min<UINT>(v, 3000);
+                    if (v > 3000) { g_filling = true; SetDlgItemInt(w, IDC_OFFSET, 3000, FALSE); g_filling = false; }
+                    Changed();
+                }
             }
             break;
         case IDC_AUTOSTART: SetAutostart(IsDlgButtonChecked(w, id) == BST_CHECKED); break;
