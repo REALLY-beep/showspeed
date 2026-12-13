@@ -29,7 +29,7 @@ Open the settings window by right-clicking the widget and choosing **Settings…
 | Layout | two lines, or one line |
 | Arrows | show or hide ↓ ↑ |
 | Colours | follow the light/dark Windows theme, or pick text, download and upload colours |
-| Background | transparent, or opaque in the taskbar colour (useful when taskbar buttons reach the widget) |
+| Background | taskbar colour at 0–100 % opacity: dims or hides taskbar buttons that reach the widget (0 = transparent) |
 | Offset from tray | gap in px, to move the widget further left |
 | Start with Windows | on/off |
 
@@ -44,7 +44,7 @@ interval_ms=1000   ; 250–10000
 one_line=0
 arrows=1
 offset_px=4
-background=transparent  ; transparent | taskbar
+background_opacity=0   ; 0–100, background in the taskbar colour
 [Font]
 name=Segoe UI
 size_pt=9
