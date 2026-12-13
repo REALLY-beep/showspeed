@@ -72,6 +72,7 @@ struct Config {
     COLORREF down      = RGB(90, 220, 140);
     COLORREF up        = RGB(110, 170, 255);
     int      offset    = 4;              // gap between widget and tray, px at 100% scale
+    bool     opaque    = false;          // fill the background with the taskbar colour
 };
 
 static Config   g_cfg;
@@ -82,7 +83,7 @@ enum Str {
     S_MENU_SETTINGS, S_AUTOSTART, S_EXIT, S_TITLE, S_LANGUAGE,
     S_UNITS, S_BYTES, S_BITS, S_INTERVAL, S_INT_05, S_INT_1, S_INT_2, S_INT_5,
     S_FONT, S_BOLD, S_ONELINE, S_ARROWS, S_COLORS, S_AUTOCOLOR,
-    S_COL_TEXT, S_COL_DOWN, S_COL_UP, S_OFFSET, S_OPENINI, S_RESET, S_CLOSE, S_COUNT
+    S_COL_TEXT, S_COL_DOWN, S_COL_UP, S_OFFSET, S_OPENINI, S_RESET, S_CLOSE, S_OPAQUE, S_COUNT
 };
 
 static const wchar_t* const kStrings[S_COUNT][2] = {
@@ -113,6 +114,7 @@ static const wchar_t* const kStrings[S_COUNT][2] = {
     {L"Открыть config.ini",              L"Open config.ini"},
     {L"Сбросить",                        L"Reset"},
     {L"Закрыть",                         L"Close"},
+    {L"Непрозрачный фон (цвет панели)",  L"Opaque background (taskbar colour)"},
 };
 
 static const wchar_t* T(Str s) { return kStrings[s][g_cfg.english ? 1 : 0]; }
@@ -166,6 +168,7 @@ static void SaveConfig() {
     WriteInt(L"Display", L"one_line", c.oneLine);
     WriteInt(L"Display", L"arrows", c.arrows);
     WriteInt(L"Display", L"offset_px", c.offset);
+    WritePrivateProfileStringW(L"Display", L"background", c.opaque ? L"taskbar" : L"transparent", g_iniPath);
     WritePrivateProfileStringW(L"Font", L"name", c.font, g_iniPath);
     WriteInt(L"Font", L"size_pt", c.fontPt);
     WriteInt(L"Font", L"bold", c.bold);
@@ -188,6 +191,8 @@ static void LoadConfig() {
     c.oneLine  = ReadInt(L"Display", L"one_line", d.oneLine, 0, 1) != 0;
     c.arrows   = ReadInt(L"Display", L"arrows", d.arrows, 0, 1) != 0;
     c.offset   = ReadInt(L"Display", L"offset_px", d.offset, 0, 3000);
+    GetPrivateProfileStringW(L"Display", L"background", L"transparent", buf, LF_FACESIZE, g_iniPath);
+    c.opaque   = _wcsicmp(buf, L"taskbar") == 0;
     GetPrivateProfileStringW(L"Font", L"name", d.font, c.font, LF_FACESIZE, g_iniPath);
     c.fontPt   = ReadInt(L"Font", L"size_pt", d.fontPt, 6, 24);
     c.bold     = ReadInt(L"Font", L"bold", d.bold, 0, 1) != 0;
@@ -337,6 +342,28 @@ static void Measure() {
     ReleaseDC(nullptr, dc);
 }
 
+static void Render();
+static COLORREF g_bgColor = RGB(32, 32, 32);   // sampled taskbar colour
+
+// Read the taskbar colour from the screen, at the left edge of the tray area
+// (a spot that is plain taskbar background, never covered by the widget).
+static void SampleTaskbarColor() {
+    if (!g_cfg.opaque) return;
+    HWND tray = FindWindowW(L"Shell_TrayWnd", nullptr);
+    if (!tray || !IsWindowVisible(tray)) return;
+    RECT tb; GetWindowRect(tray, &tb);
+    RECT notify = tb;
+    if (HWND n = FindWindowExW(tray, nullptr, L"TrayNotifyWnd", nullptr)) GetWindowRect(n, &notify);
+    else notify.left = tb.right - Scale(260);
+    POINT pt{notify.left + Scale(1), tb.top + Scale(4)};   // below the 1px top border
+    HDC dc = GetDC(nullptr);
+    COLORREF c = GetPixel(dc, pt.x, pt.y);
+    ReleaseDC(nullptr, dc);
+    if (c == CLR_INVALID || c == g_bgColor) return;
+    g_bgColor = c;
+    Render();
+}
+
 static void Render() {
     if (!g_hwnd || g_w <= 0 || g_h <= 0) return;
 
@@ -355,8 +382,12 @@ static void Render() {
     {
         Graphics g(mem);
         g.SetTextRenderingHint(TextRenderingHintAntiAliasGridFit);
-        // Almost-transparent background so the window still catches mouse clicks.
-        g.Clear(Color(1, 0, 0, 0));
+        // Opaque: taskbar colour, so buttons sliding under the widget don't show
+        // through. Otherwise almost transparent (alpha 1 still catches mouse clicks).
+        if (g_cfg.opaque)
+            g.Clear(Color(255, GetRValue(g_bgColor), GetGValue(g_bgColor), GetBValue(g_bgColor)));
+        else
+            g.Clear(Color(1, 0, 0, 0));
 
         auto toColor = [](COLORREF c) { return Color(255, GetRValue(c), GetGValue(c), GetBValue(c)); };
         Color text, down, up;
@@ -490,7 +521,7 @@ static void ApplyConfig() {
 enum {
     IDC_BYTES = 200, IDC_BITS, IDC_INTERVAL, IDC_FONT, IDC_ONELINE, IDC_ARROWS,
     IDC_AUTOCOLOR, IDC_COL_TEXT, IDC_COL_DOWN, IDC_COL_UP, IDC_OFFSET, IDC_OFFSET_SPIN,
-    IDC_AUTOSTART, IDC_OPENINI, IDC_RESET, IDC_CLOSE, IDC_LANG
+    IDC_AUTOSTART, IDC_OPENINI, IDC_RESET, IDC_CLOSE, IDC_LANG, IDC_OPAQUE
 };
 
 static const int kIntervals[] = {500, 1000, 2000, 5000};
@@ -515,6 +546,7 @@ static void FillSettings(HWND w) {
     CheckDlgButton(w, IDC_ONELINE, g_cfg.oneLine);
     CheckDlgButton(w, IDC_ARROWS, g_cfg.arrows);
     CheckDlgButton(w, IDC_AUTOCOLOR, g_cfg.autoColor);
+    CheckDlgButton(w, IDC_OPAQUE, g_cfg.opaque);
     for (int id : {IDC_COL_TEXT, IDC_COL_DOWN, IDC_COL_UP}) {
         EnableWindow(GetDlgItem(w, id), !g_cfg.autoColor);
         InvalidateRect(GetDlgItem(w, id), nullptr, TRUE);
@@ -613,7 +645,9 @@ static void BuildSettings(HWND w) {
     add(L"BUTTON", T(S_COL_TEXT), BS_OWNERDRAW | WS_TABSTOP, IDC_COL_TEXT, C,       y, 76, 26);
     add(L"BUTTON", T(S_COL_DOWN), BS_OWNERDRAW | WS_TABSTOP, IDC_COL_DOWN, C + 80,  y, 92, 26);
     add(L"BUTTON", T(S_COL_UP), BS_OWNERDRAW | WS_TABSTOP, IDC_COL_UP,   C + 176, y, 82, 26);
-    y += RH + 8;
+    y += RH + 2;
+    add(L"BUTTON", T(S_OPAQUE), BS_AUTOCHECKBOX | WS_TABSTOP, IDC_OPAQUE, C, y, CW, 22);
+    y += RH + 4;
 
     add(L"STATIC", T(S_OFFSET), 0, -1, L, y + 3, 130, 20);
     HWND ed = add(L"EDIT", L"", ES_NUMBER | WS_BORDER | WS_TABSTOP, IDC_OFFSET, C, y, 70, 24);
@@ -709,6 +743,7 @@ static LRESULT CALLBACK SettingsProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
             break;
         case IDC_ONELINE: g_cfg.oneLine = IsDlgButtonChecked(w, id) == BST_CHECKED; Changed(); break;
         case IDC_ARROWS:  g_cfg.arrows  = IsDlgButtonChecked(w, id) == BST_CHECKED; Changed(); break;
+        case IDC_OPAQUE:  g_cfg.opaque  = IsDlgButtonChecked(w, id) == BST_CHECKED; Changed(); SampleTaskbarColor(); break;
         case IDC_AUTOCOLOR:
             g_cfg.autoColor = IsDlgButtonChecked(w, id) == BST_CHECKED;
             FillSettings(w); Changed();
@@ -834,6 +869,7 @@ static LRESULT CALLBACK CtrlProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         else if (wp == TIMER_POS) {
             EnsureOverlay();
             Reposition();
+            SampleTaskbarColor();   // follow theme / accent / wallpaper changes
             // config.ini edited by hand? Reload it.
             FILETIME t = IniWriteTime();
             if (CompareFileTime(&t, &g_iniTime) != 0) {
@@ -910,6 +946,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR cmdLine, int) {
 
     Sample();
     EnsureOverlay();
+    SampleTaskbarColor();
     SetTimer(g_ctrl, TIMER_SPEED, g_cfg.interval, nullptr);
     SetTimer(g_ctrl, TIMER_POS, 500, nullptr);   // follow the tray, recover, watch config.ini
 
