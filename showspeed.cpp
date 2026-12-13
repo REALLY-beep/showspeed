@@ -284,7 +284,8 @@ static void SetAutostart(bool on) {
     if (on) {
         wchar_t path[MAX_PATH];
         GetModuleFileNameW(nullptr, path, MAX_PATH);
-        std::wstring v = L"\"" + std::wstring(path) + L"\"";
+        // --autostart: a launch at sign-in never opens the settings window.
+        std::wstring v = L"\"" + std::wstring(path) + L"\" --autostart";
         RegSetValueExW(k, kRunName, 0, REG_SZ, (const BYTE*)v.c_str(),
                        DWORD((v.size() + 1) * sizeof(wchar_t)));
     } else {
@@ -860,10 +861,13 @@ static LRESULT CALLBACK CtrlProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     return DefWindowProcW(h, msg, wp, lp);
 }
 
-int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int) {
+int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR cmdLine, int) {
+    bool autostart = cmdLine && wcsstr(cmdLine, L"--autostart");
     HANDLE mutex = CreateMutexW(nullptr, TRUE, L"Local\\ShowSpeedSingleInstance");
     if (GetLastError() == ERROR_ALREADY_EXISTS) {
-        // Already running: launching it again opens the settings window.
+        // Started at sign-in while already running (e.g. a second autostart entry): stay quiet.
+        if (autostart) return 0;
+        // Started by the user while already running: open the settings window.
         if (HWND other = FindWindowW(kCtrlClass, nullptr)) {
             DWORD pid = 0; GetWindowThreadProcessId(other, &pid);
             AllowSetForegroundWindow(pid);
@@ -881,6 +885,10 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int) {
 
     InitIniPath();
     LoadConfig();
+
+    // Older versions registered autostart without --autostart: rewrite the entry
+    // (it also follows the exe if it was moved).
+    if (AutostartEnabled()) SetAutostart(true);
 
     GdiplusStartupInput gsi;
     ULONG_PTR gdiToken;
