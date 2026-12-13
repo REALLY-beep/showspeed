@@ -27,6 +27,7 @@
 #include <objidl.h>
 #include <gdiplus.h>
 #include <string>
+#include <vector>
 #include <cstdio>
 #include <cwchar>
 #include <algorithm>
@@ -355,10 +356,14 @@ static void Measure() {
 }
 
 static void Render();
-static COLORREF g_bgColor = RGB(32, 32, 32);   // sampled taskbar colour
+// Taskbar background, one colour per pixel row (top to bottom). The taskbar
+// isn't uniform: it has a lighter top border, may get lighter or more
+// see-through towards the bottom (Start11, acrylic over the wallpaper), so a
+// single colour shows up as a box. Copying the vertical profile matches it.
+static std::vector<COLORREF> g_bgRows;
 
-// Read the taskbar colour from the screen, at the left edge of the tray area
-// (a spot that is plain taskbar background, never covered by the widget).
+// Read the profile from a thin strip at the left edge of the tray area: plain
+// taskbar background that the widget never covers.
 static void SampleTaskbarColor() {
     if (g_cfg.bgOpacity <= 0) return;
     HWND tray = FindWindowW(L"Shell_TrayWnd", nullptr);
@@ -367,10 +372,10 @@ static void SampleTaskbarColor() {
     RECT notify = tb;
     if (HWND n = FindWindowExW(tray, nullptr, L"TrayNotifyWnd", nullptr)) GetWindowRect(n, &notify);
     else notify.left = tb.right - Scale(260);
-    // Average a thin vertical strip (below the 1px top border, above the bottom
-    // edge): one pixel is noisy on a translucent taskbar that shows the wallpaper.
-    int sw = std::max(2, Scale(3)), sh = std::max(4, (int)(tb.bottom - tb.top) - Scale(10));
-    int sx = notify.left + Scale(1), sy = tb.top + Scale(5);
+
+    int sw = std::max(2, Scale(3)), sh = tb.bottom - tb.top;
+    if (sh <= 0) return;
+    int sx = notify.left + Scale(1), sy = tb.top;
     HDC screen = GetDC(nullptr);
     HDC mem = CreateCompatibleDC(screen);
     BITMAPINFO bi{};
@@ -382,18 +387,24 @@ static void SampleTaskbarColor() {
     HGDIOBJ old = SelectObject(mem, bmp);
     BitBlt(mem, 0, 0, sw, sh, screen, sx, sy, SRCCOPY);
     GdiFlush();
-    unsigned long long r = 0, gr = 0, b = 0;
+    std::vector<COLORREF> rows(sh);
     const BYTE* px = (const BYTE*)bits;
-    for (int i = 0; i < sw * sh; ++i) { b += px[i*4]; gr += px[i*4+1]; r += px[i*4+2]; }
-    int n = sw * sh;
-    COLORREF c = RGB(r / n, gr / n, b / n);
+    for (int y = 0; y < sh; ++y) {
+        unsigned r = 0, g = 0, b = 0;
+        for (int x = 0; x < sw; ++x) { const BYTE* q = px + (y * sw + x) * 4; b += q[0]; g += q[1]; r += q[2]; }
+        rows[y] = RGB(r / sw, g / sw, b / sw);
+    }
     SelectObject(mem, old); DeleteObject(bmp); DeleteDC(mem); ReleaseDC(nullptr, screen);
+
     // Ignore tiny changes so the widget doesn't redraw on every bit of noise.
-    auto diff = [](COLORREF x, COLORREF y) {
-        return abs(GetRValue(x) - GetRValue(y)) + abs(GetGValue(x) - GetGValue(y)) + abs(GetBValue(x) - GetBValue(y));
-    };
-    if (diff(c, g_bgColor) < 6) return;
-    g_bgColor = c;
+    if (rows.size() == g_bgRows.size()) {
+        long long d = 0;
+        for (size_t i = 0; i < rows.size(); ++i)
+            d += abs(GetRValue(rows[i]) - GetRValue(g_bgRows[i])) + abs(GetGValue(rows[i]) - GetGValue(g_bgRows[i]))
+               + abs(GetBValue(rows[i]) - GetBValue(g_bgRows[i]));
+        if (d < (long long)rows.size() * 4) return;
+    }
+    g_bgRows.swap(rows);
     Render();
 }
 
@@ -415,37 +426,41 @@ static void Render() {
     {
         // Draw into the DIB as premultiplied ARGB, which is what UpdateLayeredWindow
         // expects; needed for a semi-transparent background to blend correctly.
+        // Background, written pixel by pixel (premultiplied). Each row takes the
+        // taskbar colour of that row; alpha follows the chosen opacity and fades in
+        // from the left (ease-in, so buttons slide softly under the widget) and out
+        // to the right. Alpha is never below 1: invisible, but the window still
+        // catches mouse clicks.
+        {
+            BYTE* p = (BYTE*)bits;
+            float a = g_cfg.bgOpacity * 255.0f / 100.0f;
+            float fl = g_m.fadeL, fr = g_m.fadeR;
+            size_t nrows = g_bgRows.size();
+            for (int y = 0; y < g_h; ++y) {
+                COLORREF c = nrows ? g_bgRows[std::min<size_t>(nrows - 1, (size_t)y * nrows / g_h)] : RGB(0, 0, 0);
+                for (int x = 0; x < g_w; ++x) {
+                    float k = 1.0f;
+                    if (fl > 0 && x < fl) { float t = (x + 0.5f) / fl; k = t * t * (3 - 2 * t) * t; }
+                    if (fr > 0 && x > g_w - fr) { float t = (g_w - x - 0.5f) / fr; k = std::min(k, std::max(0.0f, t)); }
+                    int al = std::max(1, (int)(a * k + 0.5f));
+                    if (!nrows) al = 1;
+                    BYTE* q = p + (y * g_w + x) * 4;
+                    q[0] = (BYTE)(GetBValue(c) * al / 255);
+                    q[1] = (BYTE)(GetGValue(c) * al / 255);
+                    q[2] = (BYTE)(GetRValue(c) * al / 255);
+                    q[3] = (BYTE)al;
+                }
+            }
+        }
+
         Bitmap canvas(g_w, g_h, g_w * 4, PixelFormat32bppPARGB, (BYTE*)bits);
         Graphics g(&canvas);
-        g.SetTextRenderingHint(TextRenderingHintAntiAliasGridFit);
+        // ClearType needs an opaque background; on a see-through one use plain
+        // anti-aliasing (smoother than the grid-fitted variant).
+        bool solid = g_cfg.bgOpacity >= 100 && !g_bgRows.empty();
+        g.SetTextRenderingHint(solid ? TextRenderingHintClearTypeGridFit : TextRenderingHintAntiAlias);
         g.SetSmoothingMode(SmoothingModeAntiAlias);
         g.SetPixelOffsetMode(PixelOffsetModeHalf);
-        // Alpha 1 everywhere: invisible, but the window still catches mouse clicks.
-        g.Clear(Color(1, 0, 0, 0));
-
-        // Background in the taskbar colour at the chosen opacity, so taskbar buttons
-        // that reach the widget are dimmed or hidden. It fades in from the left, so
-        // buttons slide softly under it instead of being cut by a hard edge, and it
-        // leaves the taskbar's 1px top border visible.
-        if (g_cfg.bgOpacity > 0) {
-            BYTE a = (BYTE)(g_cfg.bgOpacity * 255 / 100);
-            BYTE r = GetRValue(g_bgColor), gg = GetGValue(g_bgColor), b = GetBValue(g_bgColor);
-            REAL top = 1, hh = (REAL)g_h - 1, W = (REAL)g_w;
-            REAL fl = g_m.fadeL, fr = g_m.fadeR;
-            // Ease-in curve: stays light at first, then closes in.
-            REAL factors[]   = {0.0f, 0.08f, 0.3f, 0.65f, 1.0f};
-            REAL positions[] = {0.0f, 0.25f, 0.5f, 0.75f, 1.0f};
-
-            LinearGradientBrush left(PointF(-0.5f, 0), PointF(fl + 0.5f, 0), Color(0, r, gg, b), Color(a, r, gg, b));
-            left.SetBlend(factors, positions, 5);
-            g.FillRectangle(&left, RectF(0, top, fl, hh));
-
-            SolidBrush body(Color(a, r, gg, b));
-            g.FillRectangle(&body, RectF(fl, top, W - fl - fr, hh));
-
-            LinearGradientBrush right(PointF(W - fr - 0.5f, 0), PointF(W + 0.5f, 0), Color(a, r, gg, b), Color(0, r, gg, b));
-            g.FillRectangle(&right, RectF(W - fr, top, fr, hh));
-        }
 
         auto toColor = [](COLORREF c) { return Color(255, GetRValue(c), GetGValue(c), GetBValue(c)); };
         Color text, down, up;
@@ -908,6 +923,23 @@ static void OpenSettings() {
 
 // ============================================================ menu + widget proc
 
+// Popup menus follow the Windows app theme (dark/light). Win32 menus are light
+// by default; uxtheme exports, by ordinal only, the switch Explorer itself uses.
+// If they are missing (very old Windows) menus just stay light.
+static void EnableDarkMenus(HWND owner) {
+    static HMODULE ux = LoadLibraryExW(L"uxtheme.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!ux) return;
+    using SetPreferredAppModeFn    = int  (WINAPI*)(int);          // #135
+    using AllowDarkModeForWindowFn = bool (WINAPI*)(HWND, bool);   // #133
+    using FlushMenuThemesFn        = void (WINAPI*)();             // #136
+    auto setMode  = (SetPreferredAppModeFn)GetProcAddress(ux, MAKEINTRESOURCEA(135));
+    auto allowWnd = (AllowDarkModeForWindowFn)GetProcAddress(ux, MAKEINTRESOURCEA(133));
+    auto flush    = (FlushMenuThemesFn)GetProcAddress(ux, MAKEINTRESOURCEA(136));
+    if (setMode) setMode(1);                 // 1 = AllowDark: dark when Windows apps are dark
+    if (allowWnd && owner) allowWnd(owner, true);
+    if (flush) flush();
+}
+
 static void ShowMenu() {
     HMENU m = CreatePopupMenu();
     AppendMenuW(m, MF_STRING, CMD_SETTINGS, T(S_MENU_SETTINGS));
@@ -980,6 +1012,7 @@ static LRESULT CALLBACK CtrlProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_DPICHANGED:
     case WM_DISPLAYCHANGE:
     case WM_SETTINGCHANGE:
+        if (msg == WM_SETTINGCHANGE) EnableDarkMenus(g_ctrl);   // light/dark switch
         ApplyConfig();   // DPI, resolution or theme changed
         return 0;
     case WM_DESTROY:
@@ -1037,6 +1070,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR cmdLine, int) {
     // Hidden top-level window: never shown, but receives broadcasts like TaskbarCreated.
     g_ctrl = CreateWindowExW(WS_EX_TOOLWINDOW, kCtrlClass, L"ShowSpeed", WS_POPUP,
                              0, 0, 0, 0, nullptr, nullptr, hi, nullptr);
+    EnableDarkMenus(g_ctrl);
 
     Sample();
     EnsureOverlay();
