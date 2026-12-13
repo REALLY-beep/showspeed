@@ -50,7 +50,7 @@ static const wchar_t* kSettingsClass = L"ShowSpeedSettings";
 static const wchar_t* kRunKey  = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 static const wchar_t* kRunName = L"ShowSpeed";
 
-enum { TIMER_SPEED = 1, TIMER_POS = 2 };
+enum { TIMER_SPEED = 1, TIMER_POS = 2, TIMER_BG = 3 };
 enum { CMD_SETTINGS = 100, CMD_AUTOSTART, CMD_EXIT };
 enum { WM_APP_SETTINGS = WM_APP + 1 };   // second launch → open settings
 
@@ -360,22 +360,35 @@ static void Render();
 // isn't uniform: it has a lighter top border, may get lighter or more
 // see-through towards the bottom (Start11, acrylic over the wallpaper), so a
 // single colour shows up as a box. Copying the vertical profile matches it.
-static std::vector<COLORREF> g_bgRows;
+//
+// It also changes all the time: a window maximised behind it, Start11 switching
+// opacity, the wallpaper showing through. So it is re-sampled every 60 ms and
+// the drawn colours glide towards the new ones instead of jumping.
+struct RGBf { float r, g, b; };
+static std::vector<RGBf>     g_bgTarget;   // last sample
+static std::vector<RGBf>     g_bgCur;      // what is drawn, easing towards the target
+static std::vector<COLORREF> g_bgRows;     // g_bgCur rounded, used by Render
 
-// Read the profile from a thin strip at the left edge of the tray area: plain
-// taskbar background that the widget never covers.
-static void SampleTaskbarColor() {
-    if (g_cfg.bgOpacity <= 0) return;
+// Sample right next to the widget: the gap between it and the tray (plus the
+// tray's own left padding). Close by, so a translucent taskbar shows the same
+// part of the wallpaper; per row take the median of the columns, so a single
+// highlighted pixel (e.g. the hovered "^" button) can't tint the widget.
+static bool SampleTaskbarRows() {
     HWND tray = FindWindowW(L"Shell_TrayWnd", nullptr);
-    if (!tray || !IsWindowVisible(tray)) return;
+    if (!tray || !IsWindowVisible(tray)) return false;
     RECT tb; GetWindowRect(tray, &tb);
     RECT notify = tb;
     if (HWND n = FindWindowExW(tray, nullptr, L"TrayNotifyWnd", nullptr)) GetWindowRect(n, &notify);
     else notify.left = tb.right - Scale(260);
 
-    int sw = std::max(2, Scale(3)), sh = tb.bottom - tb.top;
-    if (sh <= 0) return;
-    int sx = notify.left + Scale(1), sy = tb.top;
+    int x0 = notify.left, x1 = notify.left + Scale(2);
+    if (g_hwnd && IsWindowVisible(g_hwnd)) {
+        RECT wr; GetWindowRect(g_hwnd, &wr);
+        if (notify.left - wr.right >= 2) x0 = wr.right;   // the gap, if there is one
+    }
+    int sw = std::clamp(x1 - x0, 1, 16), sh = tb.bottom - tb.top;
+    if (sh <= 0) return false;
+
     HDC screen = GetDC(nullptr);
     HDC mem = CreateCompatibleDC(screen);
     BITMAPINFO bi{};
@@ -385,25 +398,49 @@ static void SampleTaskbarColor() {
     void* bits = nullptr;
     HBITMAP bmp = CreateDIBSection(screen, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
     HGDIOBJ old = SelectObject(mem, bmp);
-    BitBlt(mem, 0, 0, sw, sh, screen, sx, sy, SRCCOPY);
+    BOOL ok = BitBlt(mem, 0, 0, sw, sh, screen, x0, tb.top, SRCCOPY);
     GdiFlush();
-    std::vector<COLORREF> rows(sh);
+
+    std::vector<RGBf> rows(sh);
     const BYTE* px = (const BYTE*)bits;
+    BYTE cr[16], cg[16], cb[16];
     for (int y = 0; y < sh; ++y) {
-        unsigned r = 0, g = 0, b = 0;
-        for (int x = 0; x < sw; ++x) { const BYTE* q = px + (y * sw + x) * 4; b += q[0]; g += q[1]; r += q[2]; }
-        rows[y] = RGB(r / sw, g / sw, b / sw);
+        for (int x = 0; x < sw; ++x) {
+            const BYTE* q = px + (y * sw + x) * 4;
+            cb[x] = q[0]; cg[x] = q[1]; cr[x] = q[2];
+        }
+        std::nth_element(cr, cr + sw / 2, cr + sw);
+        std::nth_element(cg, cg + sw / 2, cg + sw);
+        std::nth_element(cb, cb + sw / 2, cb + sw);
+        rows[y] = {(float)cr[sw / 2], (float)cg[sw / 2], (float)cb[sw / 2]};
     }
     SelectObject(mem, old); DeleteObject(bmp); DeleteDC(mem); ReleaseDC(nullptr, screen);
+    if (!ok) return false;
+    g_bgTarget.swap(rows);
+    return true;
+}
 
-    // Ignore tiny changes so the widget doesn't redraw on every bit of noise.
-    if (rows.size() == g_bgRows.size()) {
-        long long d = 0;
-        for (size_t i = 0; i < rows.size(); ++i)
-            d += abs(GetRValue(rows[i]) - GetRValue(g_bgRows[i])) + abs(GetGValue(rows[i]) - GetGValue(g_bgRows[i]))
-               + abs(GetBValue(rows[i]) - GetBValue(g_bgRows[i]));
-        if (d < (long long)rows.size() * 4) return;
+// One background tick: sample, ease the drawn colours towards the sample
+// (about a third of the way per tick: smooth, settles within ~0.3 s), and
+// redraw only if what is on screen would actually change.
+static void SampleTaskbarColor() {
+    if (g_cfg.bgOpacity <= 0 || !g_hwnd) return;
+    if (!SampleTaskbarRows()) return;
+
+    if (g_bgCur.size() != g_bgTarget.size()) {
+        g_bgCur = g_bgTarget;            // first sample or taskbar resized: no easing
+    } else {
+        const float k = 0.35f;
+        for (size_t i = 0; i < g_bgCur.size(); ++i) {
+            g_bgCur[i].r += (g_bgTarget[i].r - g_bgCur[i].r) * k;
+            g_bgCur[i].g += (g_bgTarget[i].g - g_bgCur[i].g) * k;
+            g_bgCur[i].b += (g_bgTarget[i].b - g_bgCur[i].b) * k;
+        }
     }
+    std::vector<COLORREF> rows(g_bgCur.size());
+    for (size_t i = 0; i < rows.size(); ++i)
+        rows[i] = RGB((BYTE)(g_bgCur[i].r + 0.5f), (BYTE)(g_bgCur[i].g + 0.5f), (BYTE)(g_bgCur[i].b + 0.5f));
+    if (rows == g_bgRows) return;
     g_bgRows.swap(rows);
     Render();
 }
@@ -521,25 +558,28 @@ static void Render() {
 // ============================================================ widget window (child of the taskbar)
 
 static void Reposition();
+static void HookTaskbar();
 
-// Make sure the widget exists and is owned by the current taskbar window.
-// An owned window always stays above its owner and follows its topmost state,
-// so the widget is above the taskbar when the taskbar is visible and goes
-// below fullscreen apps together with it. (A true child window of the taskbar
-// gets lost whenever Explorer or Start11 repaint the taskbar.)
+// Make sure the widget exists as a child window of the current taskbar.
+// Being part of the taskbar is the only reliable way to stay on it: while the
+// Start menu or a flyout is open, Windows lifts the taskbar into a z-order band
+// that no ordinary window (topmost or owned) can get above. As a child, the
+// widget simply moves, shows and hides with the taskbar, fullscreen apps included.
 // Explorer restarts destroy it together with the old taskbar; we recreate it.
 static void EnsureOverlay() {
     HWND tray = FindWindowW(L"Shell_TrayWnd", nullptr);
     if (!tray) return;
-    if (g_hwnd && IsWindow(g_hwnd) && GetWindow(g_hwnd, GW_OWNER) == tray) return;
+    if (g_hwnd && IsWindow(g_hwnd) && GetParent(g_hwnd) == tray) return;
 
     if (g_hwnd && IsWindow(g_hwnd)) DestroyWindow(g_hwnd);
     g_hwnd = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
-                             kOverlayClass, L"ShowSpeed", WS_POPUP,
+                             kOverlayClass, L"ShowSpeed", WS_CHILD | WS_CLIPSIBLINGS,
                              0, 0, 1, 1, tray, nullptr, g_inst, nullptr);
     g_w = g_h = 0;
     g_relayout = true;
+    g_bgRows.clear(); g_bgCur.clear();
     Reposition();
+    HookTaskbar();
 }
 
 static void Reposition() {
@@ -560,36 +600,49 @@ static void Reposition() {
     int w = (int)ceilf(g_m.fadeL + content + g_m.fadeR * 0.5f);
     int h = tb.bottom - tb.top;
     POINT p{notify.left - w - Scale(g_cfg.offset), tb.top};
-
-    // Mirror the taskbar's topmost state (Explorer drops it for fullscreen apps).
-    bool trayTop = (GetWindowLongW(tray, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
-    bool ourTop  = (GetWindowLongW(g_hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
-
-    // Should never happen for an owned window, but be safe: are we below the taskbar?
-    bool below = false;
-    for (HWND x = GetWindow(g_hwnd, GW_HWNDPREV); x; x = GetWindow(x, GW_HWNDPREV))
-        if (x == tray) { below = true; break; }
+    ScreenToClient(tray, &p);   // child windows use parent-client coordinates
 
     RECT cur; GetWindowRect(g_hwnd, &cur);
+    POINT cp{cur.left, cur.top}; ScreenToClient(tray, &cp);
     bool resized = w != g_w || h != g_h;
-    bool moved   = cur.left != p.x || cur.top != p.y;
+    bool moved   = cp.x != p.x || cp.y != p.y;
     bool hidden  = !IsWindowVisible(g_hwnd);
-    if (!resized && !moved && !hidden && trayTop == ourTop && !below) return;
+    bool covered = GetWindow(tray, GW_CHILD) != g_hwnd;   // a sibling is above us
+    if (!resized && !moved && !hidden && !covered) return;
 
     g_w = w; g_h = h;
     if (resized || hidden) Render();   // draw before showing, so no blank frame
-    if (trayTop != ourTop)
-        SetWindowPos(g_hwnd, trayTop ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0,
-                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-    HWND after = nullptr;   // keep z-order
-    if (below || trayTop != ourTop) {
-        // Sit directly above the taskbar: insert right under whatever is above it.
-        HWND prev = GetWindow(tray, GW_HWNDPREV);
-        if (prev == g_hwnd) prev = GetWindow(prev, GW_HWNDPREV);
-        after = prev ? prev : (trayTop ? HWND_TOPMOST : HWND_TOP);
-    }
-    UINT flags = SWP_NOACTIVATE | SWP_SHOWWINDOW | (after ? 0 : SWP_NOZORDER);
-    SetWindowPos(g_hwnd, after, p.x, p.y, w, h, flags);
+    SetWindowPos(g_hwnd, HWND_TOP, p.x, p.y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+}
+
+// Explorer / Start11 re-stack the taskbar's own child windows whenever its
+// buttons change (a window opens or closes), which puts the task list above
+// the widget. Listen for z-order and layout changes inside the taskbar's
+// process and put the widget back on top at once, instead of waiting for the
+// timer (that was the "disappears for a second").
+static HWINEVENTHOOK g_hookReorder, g_hookLocation;
+static DWORD         g_hookPid;
+
+static void CALLBACK OnTaskbarEvent(HWINEVENTHOOK, DWORD, HWND hwnd, LONG idObject, LONG, DWORD, DWORD) {
+    if (idObject != OBJID_WINDOW && idObject != OBJID_CLIENT) return;
+    if (!g_hwnd || hwnd == g_hwnd) return;
+    HWND tray = GetParent(g_hwnd);
+    if (hwnd != tray && GetAncestor(hwnd, GA_ROOT) != tray) return;   // not part of the taskbar
+    Reposition();
+}
+
+static void HookTaskbar() {
+    HWND tray = FindWindowW(L"Shell_TrayWnd", nullptr);
+    DWORD pid = 0;
+    if (tray) GetWindowThreadProcessId(tray, &pid);
+    if (!pid || pid == g_hookPid) return;   // same Explorer as before
+    if (g_hookReorder)  UnhookWinEvent(g_hookReorder);
+    if (g_hookLocation) UnhookWinEvent(g_hookLocation);
+    g_hookReorder  = SetWinEventHook(EVENT_OBJECT_REORDER, EVENT_OBJECT_REORDER, nullptr,
+                                     OnTaskbarEvent, pid, 0, WINEVENT_OUTOFCONTEXT);
+    g_hookLocation = SetWinEventHook(EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE, nullptr,
+                                     OnTaskbarEvent, pid, 0, WINEVENT_OUTOFCONTEXT);
+    g_hookPid = pid;
 }
 
 // Call after any setting changed: re-measure, redraw, restart the timer.
@@ -992,10 +1045,10 @@ static LRESULT CALLBACK CtrlProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_TIMER:
         if (wp == TIMER_SPEED) { Sample(); Render(); }
+        else if (wp == TIMER_BG) SampleTaskbarColor();
         else if (wp == TIMER_POS) {
             EnsureOverlay();
             Reposition();
-            SampleTaskbarColor();   // follow theme / accent / wallpaper changes
             // config.ini edited by hand? Reload it.
             FILETIME t = IniWriteTime();
             if (CompareFileTime(&t, &g_iniTime) != 0) {
@@ -1076,7 +1129,8 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR cmdLine, int) {
     EnsureOverlay();
     SampleTaskbarColor();
     SetTimer(g_ctrl, TIMER_SPEED, g_cfg.interval, nullptr);
-    SetTimer(g_ctrl, TIMER_POS, 500, nullptr);   // follow the tray, recover, watch config.ini
+    SetTimer(g_ctrl, TIMER_POS, 250, nullptr);
+    SetTimer(g_ctrl, TIMER_BG, 60, nullptr);     // follow the taskbar colour closely   // follow the tray, recover, watch config.ini
 
     MSG m;
     while (GetMessageW(&m, nullptr, 0, 0)) {

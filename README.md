@@ -11,7 +11,8 @@ A small Windows app that shows your real-time internet speed on the taskbar, jus
 
 - Shows download ↓ and upload ↑ speed, updated in real time
 - Counts only physical adapters (Wi‑Fi, Ethernet), so traffic through VPN and virtual adapters is not counted twice
-- Owned by the taskbar window, so it always stays on top of the taskbar and goes below fullscreen games and videos together with it
+- Lives inside the taskbar (a child window of it), so it stays visible with the Start menu and flyouts open, and hides together with the taskbar in fullscreen games and videos
+- Optional background that follows the taskbar colour live, row by row, with soft edges
 - Follows the tray position and comes back by itself after Explorer restarts
 - Per-monitor DPI aware
 - Single instance only
